@@ -168,7 +168,7 @@
   /* ---------- Card hover effects ---------- */
   // Every card gets a cursor-following glow, an animated brand border and a light sweep
   // (styled in CSS). Mouse users also get a subtle 3D tilt toward the pointer.
-  var CARD_SELECTOR = ".service, .platform, .insight, .module, .solution, .spec, .values > div";
+  var CARD_SELECTOR = ".service, .platform, .insight, .module, .solution, .spec, .values > div, .security-card, .award, .testimonial";
   var canTilt = window.matchMedia("(hover: hover) and (pointer: fine)").matches && !reduceMotion;
 
   document.querySelectorAll(CARD_SELECTOR).forEach(function (card) {
