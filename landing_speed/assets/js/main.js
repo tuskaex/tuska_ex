@@ -85,6 +85,20 @@
     window.addEventListener("resize", debounce(fit, 150));
   }
 
+  /* ---------- Hero figure: drifts slower than the page (Kalks-style parallax) ---------- */
+  var heroPar = document.getElementById("heroPar");
+  if (heroPar && !reduceMotion) {
+    var parTick = false;
+    var parUpdate = function () {
+      parTick = false;
+      var y = window.scrollY || window.pageYOffset;
+      if (y > window.innerHeight * 1.5) return;
+      heroPar.style.transform = "translate3d(0," + Math.min(y * 0.1, 60).toFixed(1) + "px,0)";
+    };
+    window.addEventListener("scroll", function () { if (!parTick) { parTick = true; requestAnimationFrame(parUpdate); } }, { passive: true });
+    parUpdate();
+  }
+
   /* ---------- Hero stage: tilts back, straightens as it scrolls into view ---------- */
   var stage = document.getElementById("heroStage");
   if (stage && !reduceMotion) {
@@ -215,7 +229,8 @@
   }
 
   // Static fallback chart, ending at the snapshot price in the markup
-  var snapshot = parseFloat(document.getElementById("tSell").textContent) || 3605.47;
+  var tSellEl = document.getElementById("tSell");
+  var snapshot = (tSellEl && parseFloat(tSellEl.textContent)) || 3605.47;
   bars = fakeBars(BARS_SHOWN, snapshot, 4.5, 7, 0.03);
   renderHeroChart();
 
@@ -415,6 +430,7 @@
   }
 
   function loadBars() {
+    if (!chartSvg) return Promise.resolve();
     var to = Math.floor(Date.now() / 1000);
     return fetch(API + "/" + CHART_SYM + "/bars?resolution=60&live=1&to=" + to, { credentials: "omit" })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
