@@ -1,0 +1,41 @@
+# ============================================================
+# TuskaEx — BACKEND VPS (BACKEND_VPS_IP), folder /opt/tuskaex-backend
+#
+# Third file on top of the normal production pair:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#                  -f docker-compose.backend.yml up -d --build
+#
+# Runs everything except the marketing site: databases, gateway, admin API,
+# engines, the user panel (trade.tuskaex.com), the admin panel
+# (admin.tuskaex.com) and the terminal behind speedtrade.tech.
+# nginx config for this box: deploy/nginx/split-backend.conf
+#
+# Only the host ports change: 81xx/31xx instead of the prod file's
+# 8002/8003/3012/3013, so a second stack can share the box. `!override` replaces
+# the port list instead of merging it (see docker-compose.prod.yml).
+# ============================================================
+name: tuskaex
+
+services:
+  admin-api:
+    ports: !override
+      - "127.0.0.1:8103:8001"
+
+  gateway:
+    ports: !override
+      - "127.0.0.1:8102:8000"
+    # Trust X-Forwarded-Proto/-For from nginx. Without it uvicorn builds its
+    # trailing-slash redirects as http://api.tuskaex.com/..., and the website
+    # VPS's /api/v1 proxy (which targets https://api.tuskaex.com) refuses that
+    # as a cross-origin redirect and answers 502. Safe: the port above is bound
+    # to 127.0.0.1, so only nginx and the stack's own containers can reach it.
+    command: ["uvicorn", "services.gateway.src.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*"]
+
+  trader-frontend:
+    ports: !override
+      - "127.0.0.1:3112:3000"
+
+  admin-frontend:
+    ports: !override
+      - "127.0.0.1:3113:3001"

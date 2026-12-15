@@ -1,0 +1,43 @@
+# ============================================================
+# TuskaEx — WEBSITE VPS (WEBSITE_VPS_IP), folder /opt/tuskaex-website
+#
+# Standalone: do NOT combine with docker-compose.yml / prod.yml.
+#   docker compose -f docker-compose.website.yml up -d --build
+#
+# Serves tuskaex.com + www (the marketing pages, which are part of the trader
+# Next.js app). The app's same-origin /api/v1 proxy forwards over HTTPS to
+# api.tuskaex.com on the backend VPS (BACKEND_VPS_IP) instead of the docker
+# hostname `gateway`. speedtrade.tech's static landing page is served by nginx
+# straight from landing_speed/; its terminal paths are proxied to the backend.
+# nginx config for this box: deploy/nginx/split-website.conf
+#
+# Port 3112 (not 3012) so it cannot collide with a second stack on this box.
+# Keep it in step with the upstream in deploy/nginx/split-website.conf.
+# ============================================================
+name: tuskaex-website
+
+services:
+  trader-frontend:
+    build:
+      context: ./frontend/trader
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_APP_VERSION: ${APP_VERSION:-production}
+        NEXT_PUBLIC_WS_URL: wss://api.tuskaex.com
+        NEXT_PUBLIC_MARKETING_HOST: tuskaex.com
+        NEXT_PUBLIC_TRADE_HOST: trade.tuskaex.com
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+        NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: ${NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID:-}
+        # Must match the backend build, or "Trade" sends users to different places
+        # depending on which host they clicked it on.
+        NEXT_PUBLIC_TERMINAL_ORIGIN: ${NEXT_PUBLIC_TERMINAL_ORIGIN:-}
+    ports:
+      - "127.0.0.1:3112:3000"
+    environment:
+      INTERNAL_API_URL: https://api.tuskaex.com/api/v1
+      TRADER_API_PROXY_TARGET: https://api.tuskaex.com
+      NEXT_PUBLIC_WS_URL: wss://api.tuskaex.com
+      NEXT_PUBLIC_MARKETING_HOST: tuskaex.com
+      NEXT_PUBLIC_TRADE_HOST: trade.tuskaex.com
+      NEXT_PUBLIC_TERMINAL_ORIGIN: ${NEXT_PUBLIC_TERMINAL_ORIGIN:-}
+    restart: always
