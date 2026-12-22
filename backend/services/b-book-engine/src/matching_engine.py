@@ -25,6 +25,7 @@ from packages.common.src.models import (
 from packages.common.src.redis_client import redis_client, PriceChannel, is_tick_stale
 from packages.common.src.instrument_pricing import resolve_commission
 from packages.common.src.ib_commission import distribute_ib_commission
+from packages.common.src import lp_router
 
 logger = logging.getLogger("b-book-engine")
 
@@ -157,6 +158,29 @@ class MatchingEngine:
             order.status = OrderStatus.REJECTED
             return
 
+        # A-book (true STP): the triggered order is executed at PrimeXM first and
+        # fills at PrimeXM's price; a PrimeXM reject rejects the order.
+        lp_hedged = False
+        if await lp_router.should_route(db, account.user_id, bool(account.is_demo)):
+            try:
+                fill_price = await lp_router.execute(
+                    symbol=instrument.symbol, side=order.side, lots=order.lots,
+                    contract_size=instrument.contract_size, purpose="pending_fill", ref=str(order.id),
+                )
+                lp_hedged = True
+            except lp_router.LPRejected as exc:
+                order.status = OrderStatus.REJECTED
+                order.comment = (f"{order.comment or ''} | LP: {exc}").strip(" |")[:500]
+                unknown = isinstance(exc, lp_router.LPOutcomeUnknown)
+                await lp_router.alert_admins(
+                    "A-book pending order " + ("outcome unknown" if unknown else "rejected by LP"),
+                    f"Order {order.id} ({instrument.symbol} {order.side.value} {order.lots} lots): {exc}"
+                    + (" — check the PrimeXM account." if unknown else ""),
+                    about_user_id=account.user_id,
+                )
+                return
+            margin = (order.lots * instrument.contract_size * fill_price) / Decimal(str(account.leverage))
+
         # Use the SAME resolver as the gateway's market-order path so a pending
         # fill is charged identically to a market order. The previous local
         # _get_commission() only checked user > instrument > segment > default
@@ -187,6 +211,7 @@ class MatchingEngine:
             take_profit=order.take_profit,
             status=PositionStatus.OPEN,
             commission=commission,
+            lp_hedged=lp_hedged,
         )
         db.add(position)
 

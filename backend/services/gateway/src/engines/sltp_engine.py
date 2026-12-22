@@ -7,6 +7,7 @@ to match MT5 behavior.
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 from decimal import Decimal
 
@@ -20,6 +21,7 @@ from packages.common.src.models import (
 )
 from packages.common.src.notify import create_notification
 from packages.common.src import corecen_trade_client
+from packages.common.src import lp_router
 from packages.common.src.engine_lock import engine_lock
 from ..services import wallet_service
 
@@ -37,6 +39,10 @@ class SLTPEngine:
         self._running = False
         self._task = None
         self._prices: dict[str, dict] = {}
+        # A-book STP closes (lp_router): positions whose LP close was rejected
+        # wait before retrying; an UNKNOWN outcome is never retried automatically.
+        self._lp_retry_at: dict = {}
+        self._lp_hold: set = set()
 
     async def start(self):
         self._running = True
@@ -178,6 +184,43 @@ class SLTPEngine:
 
         side = _side_val(pos.side)
         contract_size = pos.instrument.contract_size if pos.instrument else Decimal("100000")
+
+        # A-book (true STP): the SL/TP close must be executed at PrimeXM first,
+        # and the position closes at PrimeXM's fill price.
+        _acct = (await db.execute(
+            select(TradingAccount).where(TradingAccount.id == pos.account_id)
+        )).scalar_one_or_none()
+        # Routed only if PrimeXM filled this position's open (pos.lp_hedged),
+        # whatever the client's book type is now.
+        if _acct and pos.lp_hedged:
+            if pos.id in self._lp_hold or time.monotonic() < self._lp_retry_at.get(pos.id, 0.0):
+                return
+            try:
+                close_price = await lp_router.execute(
+                    symbol=pos.instrument.symbol, side=lp_router.opposite(pos.side), lots=pos.lots,
+                    contract_size=contract_size, purpose=reason, ref=str(pos.id),
+                )
+                self._lp_retry_at.pop(pos.id, None)
+            except lp_router.LPOutcomeUnknown as exc:
+                self._lp_hold.add(pos.id)
+                await lp_router.alert_admins(
+                    f"A-book {reason.upper()} close outcome unknown",
+                    f"Position {pos.id} ({pos.instrument.symbol} {pos.lots} lots): {exc} "
+                    "It stays open on the platform and will not be retried — check the PrimeXM account.",
+                    about_user_id=_acct.user_id,
+                )
+                return
+            except lp_router.LPRejected as exc:
+                first = pos.id not in self._lp_retry_at
+                self._lp_retry_at[pos.id] = time.monotonic() + 30.0
+                if first:
+                    await lp_router.alert_admins(
+                        f"A-book {reason.upper()} close rejected by LP",
+                        f"Position {pos.id} ({pos.instrument.symbol} {pos.lots} lots): {exc} "
+                        "It stays open; the close is retried every 30 s.",
+                        about_user_id=_acct.user_id,
+                    )
+                return
 
         if side == "buy":
             profit = (close_price - pos.open_price) * pos.lots * contract_size

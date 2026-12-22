@@ -9,6 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from packages.common.src import lp_router
 from packages.common.src.models import (
     AccountGroup,
     AlgoApiKey,
@@ -762,7 +763,9 @@ async def delete_trading_account(
             Position.status.in_((PositionStatus.OPEN.value, PositionStatus.PARTIALLY_CLOSED.value)),
         )
     )
-    for pos in open_pos_q.scalars().all():
+    _open_pos = open_pos_q.scalars().all()
+    await lp_router.close_hedges_best_effort(db, _open_pos, purpose="account_deleted", about_user_id=user_id)
+    for pos in _open_pos:
         pos.status = PositionStatus.CLOSED.value
         pos.close_price = pos.open_price
         pos.profit = Decimal("0")
@@ -807,7 +810,9 @@ async def delete_trading_account(
                         Position.status.in_((PositionStatus.OPEN.value, PositionStatus.PARTIALLY_CLOSED.value)),
                     )
                 )
-                for pos in inv_open_q.scalars().all():
+                _inv_pos = inv_open_q.scalars().all()
+                await lp_router.close_hedges_best_effort(db, _inv_pos, purpose="master_deleted", about_user_id=alloc.investor_user_id)
+                for pos in _inv_pos:
                     pos.status = PositionStatus.CLOSED.value
                     pos.close_price = pos.open_price
                     pos.profit = Decimal("0")

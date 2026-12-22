@@ -135,6 +135,9 @@ class Position(Base):
     # so the overnight fee engine charges $0 swap. The account's
     # default leverage is irrelevant for this position.
     is_fully_funded = Column(Boolean, nullable=False, default=False, server_default="false")
+    # A-book: True only when PrimeXM filled this position's opening order.
+    # Closes go to PrimeXM if and only if this is set (lp_router).
+    lp_hedged = Column(Boolean, nullable=False, default=False, server_default="false")
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 

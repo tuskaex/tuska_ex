@@ -6,6 +6,7 @@ from decimal import Decimal
 from uuid import UUID
 from datetime import datetime
 
+from packages.common.src import lp_router
 from fastapi import HTTPException, Request
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -192,6 +193,8 @@ async def place_order(
     )
     if maintenance:
         raise HTTPException(status_code=503, detail="Platform is under maintenance. Trading is temporarily disabled.")
+
+    lp_hedged = False  # set once PrimeXM has filled this order (A-book)
 
     # --- Sequential DB queries (AsyncSession doesn't support concurrent queries) ---
     account = await validate_account(req.account_id, user_id, db)
@@ -393,6 +396,27 @@ async def place_order(
         if required_margin > real_free_margin:
             raise HTTPException(status_code=400, detail="Insufficient margin")
 
+        # A-book (true STP): execute at PrimeXM first; the client is filled only
+        # if PrimeXM fills, at PrimeXM's price. A reject rejects the client order.
+        if await lp_router.should_route(db, user_id, bool(account.is_demo)):
+            try:
+                fill_price = await lp_router.execute(
+                    symbol=instrument.symbol, side=req.side, lots=req.lots,
+                    contract_size=contract_size, purpose="open", ref=str(account.id),
+                )
+                lp_hedged = True
+            except lp_router.LPOutcomeUnknown as exc:
+                await lp_router.alert_admins(
+                    "A-book order outcome unknown",
+                    f"{instrument.symbol} {req.side} {req.lots} lots on account {account.account_number}: "
+                    f"{exc} The client's order was rejected — check the PrimeXM account.",
+                    about_user_id=user_id,
+                )
+                raise HTTPException(status_code=502, detail="The liquidity provider did not confirm the order. Please contact support before retrying.")
+            except lp_router.LPRejected as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            required_margin = calc_margin(req.lots, fill_price, contract_size, account.leverage)
+
         order.status = "filled"
         order.filled_price = fill_price
         order.filled_at = datetime.utcnow()
@@ -409,6 +433,7 @@ async def place_order(
             take_profit=req.take_profit,
             status="open",
             commission=commission,
+            lp_hedged=lp_hedged,
         )
         db.add(position)
 
@@ -484,7 +509,20 @@ async def place_order(
             device_info=ua_hdr[:2048] if ua_hdr else None,
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        if lp_hedged:
+            # PrimeXM already filled, but the client's position was not saved:
+            # the LP position is open with nothing on the platform.
+            await lp_router.alert_admins(
+                "A-book hedge without client position",
+                f"PrimeXM filled {instrument.symbol} {req.side} {req.lots} lots @ {fill_price} for account "
+                f"{account.account_number}, but saving the client's position failed. "
+                "Close it at PrimeXM or re-create the position.",
+                about_user_id=user_id,
+            )
+        raise
 
     # Fire-and-forget: email the user that a trade was placed. Captures
     # only what we need from the request-scoped objects so the background
@@ -1042,6 +1080,28 @@ async def close_position(position_id: UUID, req, user_id: UUID, db: AsyncSession
     close_lots = Decimal(str(req.lots)) if req.lots and Decimal(str(req.lots)) < pos.lots else pos.lots
     is_partial = close_lots < pos.lots
 
+    # A-book (true STP): close the hedge at PrimeXM first, at PrimeXM's price.
+    lp_closed = False
+    # Routed only if PrimeXM filled this position's open, whatever the
+    # client's book type is now.
+    if pos.lp_hedged:
+        try:
+            close_price = await lp_router.execute(
+                symbol=pos.instrument.symbol, side=lp_router.opposite(pos.side), lots=close_lots,
+                contract_size=contract_size, purpose="close", ref=str(pos.id),
+            )
+            lp_closed = True
+        except lp_router.LPOutcomeUnknown as exc:
+            await lp_router.alert_admins(
+                "A-book close outcome unknown",
+                f"Close of position {pos.id} ({pos.instrument.symbol} {close_lots} lots): {exc} "
+                "The position is still open on the platform — check the PrimeXM account.",
+                about_user_id=user_id,
+            )
+            raise HTTPException(status_code=502, detail="The liquidity provider did not confirm the close. Please contact support before retrying.")
+        except lp_router.LPRejected as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     full_profit = await calc_pnl_live(pos.side, pos.open_price, close_price, pos.lots, contract_size, instrument=pos.instrument)
 
     # If the market price has already crossed the position's SL/TP level, label
@@ -1150,7 +1210,18 @@ async def close_position(position_id: UUID, req, user_id: UUID, db: AsyncSession
     except Exception as _bonus_exc:
         logger.debug("bonus release after close failed: %s", _bonus_exc)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        if lp_closed:
+            await lp_router.alert_admins(
+                "A-book close not saved",
+                f"PrimeXM closed {pos.instrument.symbol} {close_lots} lots @ {close_price} for position {pos.id}, "
+                "but saving the close on the platform failed: the client position is still open "
+                "with no hedge. Close it on the platform at that price.",
+                about_user_id=user_id,
+            )
+        raise
 
     # Fire-and-forget: notification, Kafka event, Redis publish — don't block response
     _pos_symbol = pos.instrument.symbol if pos.instrument else ""

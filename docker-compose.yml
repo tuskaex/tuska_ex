@@ -71,6 +71,9 @@ services:
     build:
       context: .
       dockerfile: backend/services/admin/Dockerfile
+    extra_hosts:
+      # A-book: the admin Close button closes hedged positions at PrimeXM via the hub
+      - "host.docker.internal:host-gateway"
     ports:
       - "8001:8001"
     env_file:
@@ -99,6 +102,9 @@ services:
     command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001", "--reload"]
 
   gateway:
+    # Reach the PrimeXM hub's A-book order API on the host (LP_ROUTER_URL).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: .
       dockerfile: backend/services/gateway/Dockerfile
@@ -143,6 +149,9 @@ services:
       - ./backend/packages:/app/packages
 
   b-book-engine:
+    # Reach the PrimeXM hub's A-book order API on the host (LP_ROUTER_URL).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: .
       dockerfile: backend/services/b-book-engine/Dockerfile
@@ -159,6 +168,9 @@ services:
       - ./backend/packages:/app/packages
 
   risk-engine:
+    # Reach the PrimeXM hub's A-book order API on the host (LP_ROUTER_URL).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: .
       dockerfile: backend/services/risk-engine/Dockerfile

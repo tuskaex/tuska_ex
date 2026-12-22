@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.common.src import lp_router
 from packages.common.src.models import (
     User, IBApplication, IBProfile, IBCommission, Referral,
     IBCommissionPlan, SystemSetting,
@@ -885,7 +886,9 @@ async def delete_master(
                 Position.status == PositionStatus.OPEN.value,
             )
         )
-        for pos in master_open_q.scalars().all():
+        _master_pos = master_open_q.scalars().all()
+        await lp_router.close_hedges_best_effort(db, _master_pos, purpose="master_closed", about_user_id=master.user_id)
+        for pos in _master_pos:
             pos.status = PositionStatus.CLOSED.value
             pos.close_price = pos.open_price
             pos.profit = Decimal("0")
@@ -935,7 +938,9 @@ async def delete_master(
                     Position.status == PositionStatus.OPEN.value,
                 )
             )
-            for pos in inv_open_q.scalars().all():
+            _inv_pos = inv_open_q.scalars().all()
+            await lp_router.close_hedges_best_effort(db, _inv_pos, purpose="master_closed", about_user_id=alloc.investor_user_id)
+            for pos in _inv_pos:
                 pos.status = PositionStatus.CLOSED.value
                 pos.close_price = pos.open_price
                 pos.profit = Decimal("0")
