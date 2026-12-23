@@ -109,6 +109,7 @@ class QuoteBook:
         touched: List[str] = []
         symbol: Optional[str] = None
         entry: Optional[_Entry] = None
+        sized: set = set()  # sides whose size this entry update set
         for tag, val in msg:
             if tag == "302":
                 symbol = set_symbol(val)
@@ -117,18 +118,27 @@ class QuoteBook:
                     touched.append(symbol)
             elif tag == "299":
                 entry = None
+                sized = set()
                 if symbol:
                     entry = self._entries.setdefault(symbol, {}).setdefault(val, _Entry())
             elif entry is not None:
                 if tag == "188":
                     entry.bid = _f(val)
+                    # A new rate on a side cancelled earlier (size -1) brings
+                    # it back: an absent size means "unchanged" (PrimeXM spec).
+                    if "134" not in sized and entry.bid > 0 and entry.bid_size < 0:
+                        entry.bid_size = 0.0
                 elif tag == "190":
                     entry.ask = _f(val)
+                    if "135" not in sized and entry.ask > 0 and entry.ask_size < 0:
+                        entry.ask_size = 0.0
                 elif tag == "134":
+                    sized.add("134")
                     entry.bid_size = _f(val)
                     if entry.bid_size < 0:
                         entry.bid = 0.0  # bid side cancelled
                 elif tag == "135":
+                    sized.add("135")
                     entry.ask_size = _f(val)
                     if entry.ask_size < 0:
                         entry.ask = 0.0  # ask side cancelled
