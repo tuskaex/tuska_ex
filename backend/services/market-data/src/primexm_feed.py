@@ -30,6 +30,10 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from packages.common.src.fix44 import FixSession, Message, get
 
+# Redis hash platform symbol → PrimeXM's name (from SecurityList), read by
+# packages/common/src/lp_router.py when routing A-book orders.
+PXM_NAMES_KEY = "primexm:pxm_names"
+
 logger = logging.getLogger("market-data.primexm")
 
 # PrimeXM name → platform symbol, where stripping "/" isn't enough.
@@ -306,6 +310,18 @@ class PrimeXMFeed:
                 ("262", req_id), ("263", "1"), ("264", "1"),
                 ("146", "1"), ("55", name),
             ])
+        # A-book routing sends orders with PrimeXM's exact name for each
+        # symbol (the TuskaEx PrimeXM hub has no pricing session of its own).
+        try:
+            from packages.common.src.redis_client import redis_client
+            names = {plat: name for name, plat in chosen.items()}
+            if names:
+                async with redis_client.pipeline(transaction=True) as pipe:
+                    pipe.delete(PXM_NAMES_KEY)
+                    pipe.hset(PXM_NAMES_KEY, mapping=names)
+                    await pipe.execute()
+        except Exception as exc:
+            logger.warning("PrimeXM: could not save symbol names for order routing: %s", exc)
         missing = sorted(wanted - set(chosen.values()))
         logger.info(
             "PrimeXM: subscribed %d symbol(s); %d platform symbol(s) not offered by this taker%s",

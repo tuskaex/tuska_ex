@@ -146,6 +146,13 @@ class Settings(BaseSettings):
     # Extra PrimeXM-name → platform-symbol pairs, e.g. "XNG/USD=NGAS,DE30=GER40".
     PRIMEXM_SYMBOL_ALIASES: str = ""
 
+    # A-book order routing to PrimeXM (true STP) through TuskaEx's own PrimeXM
+    # hub instance (trading login T030) — see packages/common/src/lp_router.py.
+    LP_ROUTING_ENABLED: bool = False
+    LP_ROUTER_URL: str = "http://host.docker.internal:9311"
+    LP_ROUTER_TOKEN: str = ""
+    LP_ROUTING_TIMEOUT_SEC: int = 10
+
     # PrimeXM trading session (the "Trading" block of the same JSON), held by
     # the lp-bridge service. It logs on and stays connected; it sends no orders.
     PRIMEXM_TRADING_ENABLED: bool = False

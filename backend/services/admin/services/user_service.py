@@ -20,6 +20,7 @@ _redis_db0 = aioredis.from_url(
 )
 _presence_logger = logging.getLogger("user_service.presence")
 
+from packages.common.src import lp_router
 from packages.common.src.config import get_settings
 from sqlalchemy import delete as sql_delete
 from packages.common.src.models import (
@@ -601,6 +602,7 @@ async def kill_switch(
             )
         )
         positions = positions_q.scalars().all()
+        await lp_router.close_hedges_best_effort(db, positions, purpose="kill_switch", about_user_id=user_id)
         for pos in positions:
             pos.status = PositionStatus.CLOSED.value
             pos.close_price = pos.open_price

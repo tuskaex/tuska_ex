@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update, func
 from typing import Optional
 
+from packages.common.src import lp_router
 from packages.common.src.database import AsyncSessionLocal
 from packages.common.src.models import (
     AlgoApiKey, TradingAccount, Instrument, Position, PositionStatus,
@@ -293,6 +294,22 @@ async def _close_trades(symbol: str, account: TradingAccount, key_row: AlgoApiKe
         sv = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
         close_price = Decimal(str(tick["bid"])) if sv == "buy" else Decimal(str(tick["ask"]))
         contract_size = instrument.contract_size or Decimal("100000")
+
+        # A-book: a hedged position closes at PrimeXM first, at PrimeXM's
+        # price; if PrimeXM does not close it, it stays open.
+        if pos.lp_hedged:
+            try:
+                close_price = await lp_router.close_hedge(db, pos, purpose="algo_close")
+            except lp_router.LPOutcomeUnknown as exc:
+                await lp_router.alert_admins(
+                    "A-book algo close outcome unknown",
+                    f"Position {pos.id} ({instrument.symbol} {pos.lots} lots): {exc} "
+                    "It stays open on the platform — check the PrimeXM account.",
+                    about_user_id=account.user_id,
+                )
+                continue
+            except lp_router.LPRejected:
+                continue
 
         if sv == "buy":
             profit = (close_price - pos.open_price) * pos.lots * contract_size

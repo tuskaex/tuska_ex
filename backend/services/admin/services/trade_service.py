@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.common.src import lp_router
 from packages.common.src.models import (
     User, TradingAccount, Position, Order, Instrument, TradeHistory,
     PositionStatus, OrderStatus, OrderType, OrderSide, Transaction, CopyTrade,
@@ -464,6 +465,23 @@ async def close_position(
             raise HTTPException(status_code=400, detail="No market price available")
     else:
         raise HTTPException(status_code=400, detail="No price available")
+
+    # A-book: a hedged position is closed at PrimeXM first. Without an admin
+    # price override the client closes at PrimeXM's price.
+    if pos.lp_hedged:
+        try:
+            lp_px = await lp_router.close_hedge(db, pos, purpose="admin_close")
+        except lp_router.LPOutcomeUnknown as exc:
+            await lp_router.alert_admins(
+                "A-book admin close outcome unknown",
+                f"Admin close of position {pos.id}: {exc} The position is still open on the platform — "
+                "check the PrimeXM account before retrying.",
+            )
+            raise HTTPException(status_code=502, detail=f"PrimeXM did not confirm the close: {exc}")
+        except lp_router.LPRejected as exc:
+            raise HTTPException(status_code=400, detail=f"PrimeXM did not close the hedge: {exc}")
+        if lp_px is not None and not body.close_price:
+            close_price = lp_px
 
     open_price = pos.open_price or Decimal("0")
     lots = pos.lots or Decimal("0")
