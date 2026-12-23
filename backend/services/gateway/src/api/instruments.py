@@ -54,7 +54,10 @@ async def _fetch_binance_klines(
     tf = _TV_RESOLUTION_TO_BINANCE.get(resolution, "5m")
 
     # --- Check Redis cache first ---
-    cache_key = f"binance_cache:{symbol}:{tf}"
+    # The key carries the requested window: a scroll-back call (to_time set)
+    # must never be answered from the cached newest window, or older history
+    # never loads (filtering the newest 1000 bars to <= to_time returns nothing).
+    cache_key = f"binance_cache:{symbol}:{tf}:{from_time or 0}:{to_time or 0}"
     try:
         cached = await redis_client.get(cache_key)
         if cached:
