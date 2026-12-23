@@ -108,6 +108,9 @@ async def _to_dto(row: User, db: AsyncSession) -> dict:
         # with the previous holder — which makes this especially easy to miss on
         # a reassignment. The domain form reads this to say so up front.
         "has_brand": bool(row.logo_url or row.brand_name),
+        # The domain form's "website + trade subdomain" layout needs it on: with
+        # it off the apex is not served at all (tenant_hosts.hostnames_for).
+        "website_enabled": bool(row.website_enabled),
         "brand_name": row.brand_name,
         "logo_url": row.logo_url,
         "brand_color": row.brand_color,

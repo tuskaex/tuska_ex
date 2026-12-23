@@ -327,6 +327,8 @@ export interface SubAdmin {
   /** False when neither a logo nor a brand name is set, so their site would
    *  render a letter tile. Assigning a domain does not move a brand. */
   has_brand?: boolean;
+  /** Their public website switched on (needed for website + trade subdomain). */
+  website_enabled?: boolean;
   brand_name?: string | null;
   logo_url?: string | null;
   /** Theme colour `#RRGGBB`; null means the platform blue. */
