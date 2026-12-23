@@ -16,6 +16,12 @@ from packages.common.src.redis_client import redis_client, PriceChannel
 from packages.common.src.price_cache import price_cache
 
 
+async def _owner(db: AsyncSession, user_id):
+    """The caller's sub-broker (rates shown are theirs), None = platform."""
+    from packages.common.src.tenant_quotes import owner_of_user
+    return await owner_of_user(db, user_id)
+
+
 async def _mid_price(symbol: str) -> Decimal:
     raw = await price_cache.get(symbol)
     if not raw:
@@ -24,7 +30,7 @@ async def _mid_price(symbol: str) -> Decimal:
     return (Decimal(str(t["bid"])) + Decimal(str(t["ask"]))) / Decimal("2")
 
 
-async def list_trading_instruments(segment: str | None, db: AsyncSession) -> list[dict]:
+async def list_trading_instruments(segment: str | None, db: AsyncSession, user_id=None) -> list[dict]:
     q = (
         select(Instrument)
         .where(Instrument.is_active == True)
@@ -47,10 +53,10 @@ async def list_trading_instruments(segment: str | None, db: AsyncSession) -> lis
         if ic and ic.is_enabled is False:
             continue
 
-        sv, st, pimp = await resolve_spread_config(db, inst)
+        sv, st, pimp = await resolve_spread_config(db, inst, owner_id=await _owner(db, user_id))
         mid = await _mid_price(inst.symbol)
         # Catalog preview shows the rack rate; tier and XP discount apply at order time.
-        comm = await resolve_commission(db, inst, Decimal("1"), mid, apply_xp_discount=False)
+        comm = await resolve_commission(db, inst, Decimal("1"), mid, apply_xp_discount=False, owner_id=await _owner(db, user_id))
 
         out.append(
             {
@@ -71,7 +77,7 @@ async def list_trading_instruments(segment: str | None, db: AsyncSession) -> lis
     return out
 
 
-async def get_trading_instrument(symbol: str, db: AsyncSession) -> dict:
+async def get_trading_instrument(symbol: str, db: AsyncSession, user_id=None) -> dict:
     r = await db.execute(
         select(Instrument)
         .where(Instrument.symbol == symbol.upper(), Instrument.is_active == True)
@@ -86,9 +92,9 @@ async def get_trading_instrument(symbol: str, db: AsyncSession) -> dict:
     if ic and ic.is_enabled is False:
         raise HTTPException(status_code=404, detail="Instrument not available")
 
-    sv, st, pimp = await resolve_spread_config(db, inst)
+    sv, st, pimp = await resolve_spread_config(db, inst, owner_id=await _owner(db, user_id))
     mid = await _mid_price(inst.symbol)
-    comm = await resolve_commission(db, inst, Decimal("1"), mid)
+    comm = await resolve_commission(db, inst, Decimal("1"), mid, owner_id=await _owner(db, user_id))
     return {
         "id": str(inst.id),
         "symbol": inst.symbol,

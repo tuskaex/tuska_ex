@@ -14,6 +14,7 @@ circuits for 'admin'/'super_admin' (dependencies.ADMIN_BYPASS_ROLES), so a
 sub-admin carrying that role would bypass every permission check and see every
 tenant's clients. The whole feature rests on sub_admin being outside that tuple.
 """
+import logging
 import re
 import secrets
 import uuid
@@ -28,6 +29,8 @@ from packages.common.src.auth import hash_password
 from packages.common.src.models import User, Employee, TradingAccount
 from packages.common.src.admin_schemas import PaginatedResponse
 from dependencies import write_audit_log, EMPLOYEE_ROLE_PERMISSIONS
+
+logger = logging.getLogger("admin.sub_admin_service")
 
 SUB_ADMIN_ROLE = "sub_admin"
 
@@ -258,6 +261,20 @@ async def pool_report(*, sub_admin_id: uuid.UUID, admin: User, db: AsyncSession)
 
 # ─── Write ───────────────────────────────────────────────────────────────
 
+def _clean_tenant_permissions(permissions: list[str] | None) -> list[str]:
+    """Deduplicate and validate a tenant's permission list against
+    TENANT_GRANTABLE_PERMISSIONS; refuse anything outside it."""
+    from dependencies import TENANT_GRANTABLE_PERMISSIONS
+    clean = sorted({str(p).strip() for p in (permissions or []) if str(p).strip()})
+    unknown = [p for p in clean if p not in TENANT_GRANTABLE_PERMISSIONS]
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"These permissions can't be given to a sub-broker: {', '.join(unknown)}",
+        )
+    return clean
+
+
 async def create_sub_admin(
     *, email: str, password: str, first_name: str | None, last_name: str | None,
     phone: str | None, permissions: list[str],
@@ -308,9 +325,16 @@ async def create_sub_admin(
         brand_name=brand_name,
         brand_color=brand_color,
         admin_color=admin_color,
+        # Every broker gets their own website from the start. With it off by
+        # default their domain opened straight on the login page until
+        # someone found the switch, which kept happening with new brokers.
+        # It can still be turned off in their Website panel.
+        website_enabled=True,
     )
     db.add(user)
     await db.flush()
+    from services.branding_service import next_website_seed
+    user.website_seed = await next_website_seed(db)
 
     # Allocate the public code now. Retry on the (vanishingly unlikely) clash
     # rather than surfacing an IntegrityError from the unique index.
@@ -327,7 +351,7 @@ async def create_sub_admin(
         # how signups are attributed. Fail loudly instead of saving one without.
         raise HTTPException(status_code=500, detail="Could not allocate a broker code; please retry.")
 
-    clean = sorted({str(p).strip() for p in (permissions or []) if str(p).strip()})
+    clean = _clean_tenant_permissions(permissions)
     db.add(Employee(user_id=user.id, role=SUB_ADMIN_ROLE, is_active=True,
                     extra_permissions=clean))
     await db.flush()
@@ -380,7 +404,7 @@ async def update_permissions(
         raise HTTPException(status_code=404, detail="Sub-admin permission row missing")
 
     old = sorted(set(emp.extra_permissions or []))
-    clean = sorted({str(p).strip() for p in (permissions or []) if str(p).strip()})
+    clean = _clean_tenant_permissions(permissions)
     emp.extra_permissions = clean
 
     await write_audit_log(
@@ -437,6 +461,19 @@ async def reset_password(
     return {"message": "Password reset", "sub_admin_id": str(sub.id)}
 
 
+async def _retire_tenant_staff(sub_id: uuid.UUID, db: AsyncSession) -> None:
+    """A retiring sub-broker's own staff lose panel access: suspended and
+    deactivated, and kept linked to the sub-broker so they never turn into
+    platform clients when the sub-broker's clients are released."""
+    staff_ids = (await db.execute(
+        select(User.id).where(User.assigned_admin_id == sub_id, User.role == "tenant_staff")
+    )).scalars().all()
+    if not staff_ids:
+        return
+    await db.execute(update(User).where(User.id.in_(staff_ids)).values(status="suspended"))
+    await db.execute(update(Employee).where(Employee.user_id.in_(staff_ids)).values(is_active=False))
+
+
 async def delete_sub_admin(
     *, sub_admin_id: uuid.UUID, admin: User, ip_address: str | None, db: AsyncSession,
 ) -> dict:
@@ -454,9 +491,10 @@ async def delete_sub_admin(
     _only_super_admin(admin)
     sub = await _load_sub_admin(sub_admin_id, db)
 
+    await _retire_tenant_staff(sub.id, db)
     released = (await db.execute(
         update(User)
-        .where(User.assigned_admin_id == sub.id)
+        .where(User.assigned_admin_id == sub.id, User.role != "tenant_staff")
         .values(assigned_admin_id=None,
                 last_transferred_at=datetime.now(timezone.utc),
                 last_transferred_by=admin.id)
@@ -486,54 +524,50 @@ async def delete_sub_admin(
     )
     await db.commit()
     from packages.common.src import tenant_hosts
+    from packages.common.src.redis_client import bump_tenant_quotes_version
     tenant_hosts.invalidate()
+    await bump_tenant_quotes_version()
     return {"message": "Sub-admin deactivated", "clients_released": len(released)}
 
 
-# Rows that are the sub-admin's own and go with them. Every other reference to
-# their user id (approved_by, reviewed_by, audit admin_id, ...) is nulled, so
-# the history row survives without the name.
+# Rows that are a user's own and go with them. Every other reference to their
+# user id (approved_by, reviewed_by, audit admin_id, ...) is nulled, so the
+# history row survives without the name.
 _OWN_ROW_TABLES = {"employees", "notifications", "charge_configs", "spread_configs", "swap_configs"}
 
+# Tables whose rows belong to one sub-broker through `owner_admin_id`, in an
+# order that deletes referencing rows before the rows they reference
+# (contests and configs point at account groups). Any other table with an
+# owner_admin_id column is found in the catalog and deleted after these.
+_OWNED_TABLE_ORDER = (
+    "contests", "bonus_offers", "ib_commission_plans", "banners", "bank_accounts",
+    "admin_deposit_wallets", "charge_configs", "spread_configs", "swap_configs",
+    "account_groups", "tenant_settings",
+)
 
-async def hard_delete_sub_admin(
-    *, sub_admin_id: uuid.UUID, admin: User, ip_address: str | None, db: AsyncSession,
-) -> dict:
-    """Remove a broker completely: login, domain, branding and the row itself.
+_FK_TO = """
+    SELECT cl.relname AS tbl, att.attname AS col, att.attnotnull AS notnull,
+           con.confdeltype::text AS ondel
+      FROM pg_constraint con
+      JOIN pg_class cl ON cl.oid = con.conrelid
+      JOIN pg_namespace ns ON ns.oid = cl.relnamespace AND ns.nspname = 'public'
+      JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1]
+     WHERE con.contype = 'f'
+       AND con.confrelid = CAST(:target AS regclass)
+       AND array_length(con.conkey, 1) = 1
+"""
 
-    Their clients are real traders with balances, so they are never deleted —
-    they move to the platform pool, exactly as on deactivation.
-    """
+
+async def _delete_user_row(user_id: uuid.UUID, db: AsyncSession) -> None:
+    """Delete one user row: their own rows go, every other reference is
+    nulled. Raises 409 if a NOT NULL reference (real history) still holds it."""
     from sqlalchemy import text
 
-    _only_super_admin(admin)
-    sub = await _load_sub_admin(sub_admin_id, db)
-    email, domain = sub.email, sub.custom_domain
-
-    released = (await db.execute(
-        update(User)
-        .where(User.assigned_admin_id == sub.id)
-        .values(assigned_admin_id=None,
-                last_transferred_at=datetime.now(timezone.utc),
-                last_transferred_by=admin.id)
-        .returning(User.id)
-    )).scalars().all()
-
-    # Every single-column FK to users that would block the delete. Read from
-    # the catalog rather than hard-coded, so a table added later is covered.
-    refs = (await db.execute(text("""
-        SELECT cl.relname AS tbl, att.attname AS col, att.attnotnull AS notnull
-          FROM pg_constraint con
-          JOIN pg_class cl ON cl.oid = con.conrelid
-          JOIN pg_namespace ns ON ns.oid = cl.relnamespace AND ns.nspname = 'public'
-          JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1]
-         WHERE con.contype = 'f'
-           AND con.confrelid = 'public.users'::regclass
-           AND con.confdeltype IN ('a', 'r')
-           AND array_length(con.conkey, 1) = 1
-    """))).all()
-    for tbl, col, notnull in refs:
-        params = {"id": sub.id}
+    refs = (await db.execute(text(_FK_TO), {"target": "public.users"})).all()
+    for tbl, col, notnull, ondel in refs:
+        if ondel not in ("a", "r"):
+            continue  # CASCADE / SET NULL: the database does it
+        params = {"id": user_id}
         if tbl in _OWN_ROW_TABLES:
             await db.execute(text(f'DELETE FROM "{tbl}" WHERE "{col}" = :id'), params)
         elif not notnull:
@@ -541,23 +575,149 @@ async def hard_delete_sub_admin(
         else:
             n = (await db.execute(text(f'SELECT count(*) FROM "{tbl}" WHERE "{col}" = :id'), params)).scalar()
             if n:
-                await db.rollback()
                 raise HTTPException(
                     status_code=409,
                     detail=f"Cannot delete: this broker still has records in {tbl}. Deactivate instead.",
                 )
+    await db.execute(text('DELETE FROM users WHERE id = :id'), {"id": user_id})
 
-    await db.execute(text('DELETE FROM users WHERE id = :id'), {"id": sub.id})
+
+async def _purge_tenant_data(sub_id: uuid.UUID, db: AsyncSession) -> dict:
+    """Delete everything the sub-broker owns (owner_admin_id rows), keeping
+    their former clients' accounts and history intact.
+
+    Nulling owner_admin_id instead, which is what a plain user delete did,
+    is the worst outcome: NULL owner means PLATFORM, so the deleted broker's
+    account types, bank accounts, deposit wallets, bonuses, banners and
+    contests became the platform's own and were offered to every client.
+
+    Returns what was removed, and the banner image names to delete from disk
+    after the commit.
+    """
+    from sqlalchemy import text
+
+    owned = [t for (t,) in (await db.execute(text(
+        "SELECT table_name FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND column_name = 'owner_admin_id'"
+    ))).all()]
+    order = [t for t in _OWNED_TABLE_ORDER if t in owned] + sorted(t for t in owned if t not in _OWNED_TABLE_ORDER)
+    p = {"sub": sub_id}
+
+    # Former clients' trading accounts in the broker's account types move to
+    # the platform's matching type (same demo/live, same name if there is
+    # one), so they keep trading on platform terms. (TuskaEx has no cent
+    # accounts, so there is no currency to match on.)
+    groups = (await db.execute(text(
+        "SELECT id, name, is_demo FROM account_groups WHERE owner_admin_id = :sub"), p)).all()
+    for gid, name, demo in groups:
+        target = (await db.execute(text("""
+            SELECT id FROM account_groups
+             WHERE owner_admin_id IS NULL AND is_demo = :demo
+             ORDER BY (lower(name) = lower(:name)) DESC, is_active DESC, created_at
+             LIMIT 1"""), {"demo": bool(demo), "name": name or ""})).scalar()
+        await db.execute(text("UPDATE trading_accounts SET account_group_id = :t WHERE account_group_id = :g"),
+                         {"t": target, "g": gid})
+
+    # Accounts that only existed for the broker's contests end with them.
+    if "contests" in owned:
+        await db.execute(text("""
+            UPDATE trading_accounts SET is_active = FALSE
+             WHERE contest_id IN (SELECT id FROM contests WHERE owner_admin_id = :sub)"""), p)
+
+    banners: list[str] = []
+    if "banners" in owned:
+        banners = [u for (u,) in (await db.execute(text(
+            "SELECT image_url FROM banners WHERE owner_admin_id = :sub"), p)).all() if u]
+
+    counts: dict[str, int] = {}
+    for tbl in order:
+        # Rows elsewhere pointing at the rows about to go: history keeps its
+        # row and loses the link (a deposit keeps its amount, not the bank).
+        for dep, col, notnull, ondel in (await db.execute(text(_FK_TO), {"target": f"public.{tbl}"})).all():
+            if dep in owned or ondel not in ("a", "r") or notnull:
+                continue
+            await db.execute(text(
+                f'UPDATE "{dep}" SET "{col}" = NULL WHERE "{col}" IN '
+                f'(SELECT id FROM "{tbl}" WHERE owner_admin_id = :sub)'), p)
+        n = (await db.execute(text(f'DELETE FROM "{tbl}" WHERE owner_admin_id = :sub'), p)).rowcount
+        if n:
+            counts[tbl] = n
+
+    # The broker's own audit trail (entries scoped to their tenant).
+    n = (await db.execute(text("DELETE FROM audit_logs WHERE tenant_id = :sub"), p)).rowcount
+    if n:
+        counts["audit_logs"] = n
+    return {"counts": counts, "banners": banners}
+
+
+def _remove_files(logo: str | None, banners: list[str]) -> None:
+    """Best effort: a stale file is harmless, a failed delete must not 500."""
+    from pathlib import Path
+    try:
+        if logo:
+            from services.branding_service import UPLOAD_DIR as logo_dir
+            (logo_dir / Path(logo).name).unlink(missing_ok=True)
+        if banners:
+            from services.banner_service import UPLOAD_DIR as banner_dir
+            for url in banners:
+                (banner_dir / Path(url).name).unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not remove a deleted broker's files: %s", e)
+
+
+async def hard_delete_sub_admin(
+    *, sub_admin_id: uuid.UUID, admin: User, ip_address: str | None, db: AsyncSession,
+) -> dict:
+    """Remove a broker completely: login, staff, domain, website, branding,
+    logo, account types, spreads, swaps, charges, bank accounts, deposit
+    wallets, bonuses, IB plans, banners, contests, settings and their audit
+    trail.
+
+    Their clients are real traders with balances, so they are never deleted:
+    they move to the platform pool, and their accounts to the platform's
+    matching account type, with all trade and money history kept.
+    """
+    _only_super_admin(admin)
+    sub = await _load_sub_admin(sub_admin_id, db)
+    email, domain, logo = sub.email, sub.custom_domain, sub.logo_url
+
+    released = (await db.execute(
+        update(User)
+        .where(User.assigned_admin_id == sub.id, User.role != "tenant_staff")
+        .values(assigned_admin_id=None,
+                last_transferred_at=datetime.now(timezone.utc),
+                last_transferred_by=admin.id)
+        .returning(User.id)
+    )).scalars().all()
+
+    try:
+        purged = await _purge_tenant_data(sub.id, db)
+        # The broker's own staff go with them (not released as clients).
+        staff_ids = (await db.execute(
+            select(User.id).where(User.assigned_admin_id == sub.id, User.role == "tenant_staff")
+        )).scalars().all()
+        for sid in staff_ids:
+            await _delete_user_row(sid, db)
+        await _delete_user_row(sub.id, db)
+    except HTTPException:
+        await db.rollback()
+        raise
+
     await write_audit_log(
         db, admin.id, "hard_delete_sub_admin", "sub_admin", sub_admin_id,
         old_values={"email": email, "custom_domain": domain},
-        new_values={"deleted": True, "clients_released": len(released)},
+        new_values={"deleted": True, "clients_released": len(released),
+                    "staff_deleted": len(staff_ids), "removed": purged["counts"]},
         ip_address=ip_address,
     )
     await db.commit()
+    _remove_files(logo, purged["banners"])
     from packages.common.src import tenant_hosts
+    from packages.common.src.redis_client import bump_tenant_quotes_version
     tenant_hosts.invalidate()
-    return {"message": "Sub-broker deleted", "clients_released": len(released)}
+    await bump_tenant_quotes_version()
+    return {"message": "Sub-broker deleted", "clients_released": len(released),
+            "staff_deleted": len(staff_ids), "removed": purged["counts"]}
 
 
 # ─── Tenant branding, set by the platform owner ──────────────────────────
@@ -593,17 +753,26 @@ async def update_branding(
     *, sub_admin_id: uuid.UUID, brand_name: str | None, support_email: str | None,
     support_whatsapp: str | None, admin: User, ip_address: str | None,
     db: AsyncSession, brand_color: str | None = None, admin_color: str | None = None,
+    website_enabled: bool | None = None, company_legal_name: str | None = None,
+    company_address: str | None = None, website_headline: str | None = None,
+    website_subheadline: str | None = None, website_about: str | None = None,
+    website_template: str | None = None, website_reshuffle: bool | None = None,
 ) -> dict:
     from services import branding_service as _b
 
     sub = await _brand_target(sub_admin_id, admin, db)
     old = {"brand_name": sub.brand_name, "support_email": sub.support_email,
            "support_whatsapp": sub.support_whatsapp,
-           "brand_color": sub.brand_color, "admin_color": sub.admin_color}
+           "brand_color": sub.brand_color, "admin_color": sub.admin_color,
+           "website_enabled": bool(sub.website_enabled)}
     out = await _b.update_branding(
         admin=admin, owner=sub, brand_name=brand_name,
         support_email=support_email, support_whatsapp=support_whatsapp,
-        brand_color=brand_color, admin_color=admin_color, db=db,
+        brand_color=brand_color, admin_color=admin_color,
+        website_enabled=website_enabled, company_legal_name=company_legal_name,
+        company_address=company_address, website_headline=website_headline,
+        website_subheadline=website_subheadline, website_about=website_about,
+        website_template=website_template, website_reshuffle=website_reshuffle, db=db,
     )
     await write_audit_log(
         db, admin.id, "update_sub_admin_branding", "sub_admin", sub.id,
@@ -612,7 +781,8 @@ async def update_branding(
                     "support_email": out["support_email"],
                     "support_whatsapp": out["support_whatsapp"],
                     "brand_color": out["brand_color"],
-                    "admin_color": out["admin_color"]},
+                    "admin_color": out["admin_color"],
+                    "website_enabled": out["website_enabled"]},
         ip_address=ip_address,
     )
     await db.commit()
@@ -736,6 +906,8 @@ async def assign_users(
         ip_address=ip_address,
     )
     await db.commit()
+    from packages.common.src.redis_client import bump_tenant_quotes_version
+    await bump_tenant_quotes_version()  # moved clients' quotes follow at once
     return {"moved": len(moved), "failed": failed}
 
 

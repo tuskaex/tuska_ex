@@ -111,6 +111,12 @@ class MatchingEngine:
                             continue
 
                         bid, ask = price_data
+                        # A sub-broker's own spread: trigger and fill on their
+                        # client's quote (tenant_quotes), as their terminal shows.
+                        acct = await db.get(TradingAccount, order.account_id)
+                        if acct is not None:
+                            from packages.common.src import tenant_quotes
+                            bid, ask = await tenant_quotes.client_quote(db, acct.user_id, order.instrument.symbol, bid, ask)
                         triggered = False
 
                         if order.order_type == OrderType.LIMIT:

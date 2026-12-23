@@ -63,6 +63,12 @@ export default function ConfigPage() {
   const [showAdd, setShowAdd] = useState(false);
   const [addForm, setAddForm] = useState({ symbol: '', display_name: '', segment: 'forex' });
   const [adding, setAdding] = useState(false);
+  // A sub-broker edits only their own commission/spread/swap; instruments and
+  // price impact stay the platform's (the API ignores them for a sub-broker).
+  const [isTenant, setIsTenant] = useState(false);
+  useEffect(() => {
+    adminApi.get<{ role?: string }>('/auth/me').then((me) => setIsTenant(me?.role === 'sub_admin' || me?.role === 'tenant_staff')).catch(() => {});
+  }, []);
 
   const fetchData = useCallback(async () => {
     try {
@@ -208,17 +214,19 @@ export default function ConfigPage() {
               >
                 Apply
               </button>
-              <button
-                type="button"
-                onClick={() => setShowAdd(true)}
-                className="text-xxs px-3 py-1.5 rounded-md bg-accent text-white font-semibold hover:opacity-90"
-              >
-                Add Instrument
-              </button>
+              {!isTenant && (
+                <button
+                  type="button"
+                  onClick={() => setShowAdd(true)}
+                  className="text-xxs px-3 py-1.5 rounded-md bg-accent text-white font-semibold hover:opacity-90"
+                >
+                  Add Instrument
+                </button>
+              )}
             </div>
           </div>
 
-          {showAdd && (
+          {showAdd && !isTenant && (
             <div className="px-4 py-3 border-b border-border-primary bg-bg-tertiary/30 flex flex-wrap items-end gap-2">
               <div>
                 <label className="text-xxs text-text-tertiary block mb-0.5">Symbol</label>
@@ -307,7 +315,7 @@ export default function ConfigPage() {
                                 </div>
                               </td>
                               <td className="px-3 py-1.5 text-center">
-                                <input type="number" step="any" min="0" value={editState.price_impact} onChange={e => setEditState({ ...editState, price_impact: e.target.value })} placeholder="0" className="w-20 px-1.5 py-1 text-xs bg-bg-input border border-border-primary rounded text-center font-mono text-warning" />
+                                <input type="number" step="any" min="0" disabled={isTenant} title={isTenant ? 'Set by the platform' : undefined} value={editState.price_impact} onChange={e => setEditState({ ...editState, price_impact: e.target.value })} placeholder="0" className="disabled:opacity-40 w-20 px-1.5 py-1 text-xs bg-bg-input border border-border-primary rounded text-center font-mono text-warning" />
                               </td>
                               <td className="px-3 py-1.5 text-center">
                                 <input type="number" step="0.01" value={editState.swap_long} onChange={e => setEditState({ ...editState, swap_long: e.target.value })} className="w-16 px-1.5 py-1 text-xs bg-bg-input border border-border-primary rounded text-center font-mono tabular-nums text-text-primary" />

@@ -186,10 +186,11 @@ async def place_order(
     # Global platform caps sit on top of per-instrument limits (InstrumentConfig).
     maintenance, max_trades, max_pending, global_max_lot, global_min_lot = await asyncio.gather(
         get_bool_setting("maintenance_mode", False),
-        get_int_setting("max_open_trades", 200),
-        get_int_setting("max_pending_orders", 100),
-        get_float_setting("max_lot_size", 100.0),
-        get_float_setting("min_lot_size", 0.01),
+        # A sub-broker may tighten these for their own clients (tenant_settings).
+        get_int_setting("max_open_trades", 200, user_id=user_id),
+        get_int_setting("max_pending_orders", 100, user_id=user_id),
+        get_float_setting("max_lot_size", 100.0, user_id=user_id),
+        get_float_setting("min_lot_size", 0.01, user_id=user_id),
     )
     if maintenance:
         raise HTTPException(status_code=503, detail="Platform is under maintenance. Trading is temporarily disabled.")
@@ -304,7 +305,12 @@ async def place_order(
     # Per-user execution spread (opt-in). Re-derive THIS user's bid/ask from the
     # broadcast mid so the fill reflects their resolved (per-user / per-tier)
     # spread. Off by default → bid/ask stay the global broadcast quote.
-    if _get_settings().USER_SPREAD_AT_EXECUTION:
+    from packages.common.src.tenant_quotes import client_quote, tenant_quoting_active
+    if await tenant_quoting_active(db, user_id):
+        # The client's sub-broker has their own spread: fill at the same quote
+        # their terminal shows (tenant_quotes), not the platform broadcast.
+        bid, ask = await client_quote(db, user_id, instrument.symbol, bid, ask)
+    elif _get_settings().USER_SPREAD_AT_EXECUTION:
         try:
             bid, ask = await resolve_user_quote(
                 db, instrument, bid, ask,
@@ -813,7 +819,9 @@ async def list_positions(account_id: UUID, user_id: UUID, status: str, db: Async
 
         if tick_data and pos_status == "open":
             tick = json.loads(tick_data)
-            current_price = float(tick["bid"]) if sv == "buy" else float(tick["ask"])
+            from packages.common.src.tenant_quotes import client_quote
+            q_bid, q_ask = await client_quote(db, user_id, pos.instrument.symbol, tick["bid"], tick["ask"])
+            current_price = float(q_bid) if sv == "buy" else float(q_ask)
             profit = float(await calc_pnl_live(pos.side, pos.open_price, Decimal(str(current_price)), pos.lots, contract_size, instrument=pos.instrument))
 
         copy_trade_q = await db.execute(
@@ -1065,7 +1073,10 @@ async def close_position(position_id: UUID, req, user_id: UUID, db: AsyncSession
     # Per-user execution spread (opt-in) — mirror the open fill so the spread is
     # crossed exactly once per round trip at the user's own rate. Off by default
     # → close uses the global broadcast bid/ask.
-    if _get_settings().USER_SPREAD_AT_EXECUTION and pos.instrument:
+    from packages.common.src.tenant_quotes import client_quote, tenant_quoting_active
+    if pos.instrument and await tenant_quoting_active(db, user_id):
+        c_bid, c_ask = await client_quote(db, user_id, pos.instrument.symbol, c_bid, c_ask)
+    elif _get_settings().USER_SPREAD_AT_EXECUTION and pos.instrument:
         try:
             c_bid, c_ask = await resolve_user_quote(
                 db, pos.instrument, c_bid, c_ask,

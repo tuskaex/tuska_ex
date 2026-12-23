@@ -11,7 +11,7 @@ from packages.common.src.models import (
     User, MasterAccount, TradingAccount, InvestorAllocation,
     CopyTrade, TradeHistory, Transaction, Position, AccountGroup,
 )
-from dependencies import write_audit_log, platform_user_ids, assert_platform_client
+from dependencies import write_audit_log
 from packages.common.src.admin_fees import credit_admin_fee
 
 
@@ -19,12 +19,16 @@ def _generate_pool_account_number(prefix: str = "PM") -> str:
     return f"{prefix}{secrets.randbelow(90000000) + 10000000}"
 
 
-async def pamm_analytics(db: AsyncSession) -> dict:
+def _in_pool(scope_ids):
+    """Masters belonging to the caller's pool (None = no restriction)."""
+    return MasterAccount.user_id.in_(scope_ids) if scope_ids is not None else True
+
+
+async def pamm_analytics(db: AsyncSession, scope_ids=None, platform_view: bool = True) -> dict:
     pamm_result = await db.execute(
         select(MasterAccount, User)
         .join(User, MasterAccount.user_id == User.id)
-        .where(MasterAccount.status == "approved", MasterAccount.master_type == "pamm",
-               MasterAccount.user_id.in_(platform_user_ids()))
+        .where(MasterAccount.status == "approved", MasterAccount.master_type == "pamm", _in_pool(scope_ids))
         .order_by(MasterAccount.created_at.desc())
     )
     pamm_rows = pamm_result.all()
@@ -32,19 +36,22 @@ async def pamm_analytics(db: AsyncSession) -> dict:
     mam_result = await db.execute(
         select(MasterAccount, User)
         .join(User, MasterAccount.user_id == User.id)
-        .where(MasterAccount.status == "approved", MasterAccount.master_type == "mamm",
-               MasterAccount.user_id.in_(platform_user_ids()))
+        .where(MasterAccount.status == "approved", MasterAccount.master_type == "mamm", _in_pool(scope_ids))
         .order_by(MasterAccount.created_at.desc())
     )
     mam_rows = mam_result.all()
 
     # Sum all admin platform commissions (type=admin_commission from credit_admin_fee)
-    fee_result = await db.execute(
-        select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-            Transaction.type == "admin_commission",
+    # Platform commission is the platform's revenue; a sub-broker's view shows none.
+    if platform_view:
+        fee_result = await db.execute(
+            select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                Transaction.type == "admin_commission",
+            )
         )
-    )
-    admin_fee_revenue = float(fee_result.scalar() or 0)
+        admin_fee_revenue = float(fee_result.scalar() or 0)
+    else:
+        admin_fee_revenue = 0.0
 
     pamm_pools = []
     total_pamm_capital = 0.0
@@ -121,7 +128,6 @@ async def distribute_pamm_profit(
     master = master_result.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="PAMM pool not found or not approved")
-    await assert_platform_client(master.user_id, db)
 
     master_pnl_result = await db.execute(
         select(func.coalesce(func.sum(TradeHistory.profit), 0)).where(
@@ -240,10 +246,8 @@ async def distribute_pamm_profit(
     }
 
 
-async def list_master_requests(page: int, per_page: int, db: AsyncSession) -> dict:
-    query = select(MasterAccount).where(
-        MasterAccount.status == "pending", MasterAccount.user_id.in_(platform_user_ids()),
-    )
+async def list_master_requests(page: int, per_page: int, db: AsyncSession, scope_ids=None) -> dict:
+    query = select(MasterAccount).where(MasterAccount.status == "pending", _in_pool(scope_ids))
     count_q = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_q)).scalar() or 0
 
@@ -292,7 +296,6 @@ async def approve_master_request(
     master = result.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="Master request not found")
-    await assert_platform_client(master.user_id, db)
     if master.status != "pending":
         raise HTTPException(status_code=400, detail="Request is not pending")
 
@@ -370,7 +373,6 @@ async def reject_master_request(
     master = result.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="Master request not found")
-    await assert_platform_client(master.user_id, db)
     if master.status != "pending":
         raise HTTPException(status_code=400, detail="Request is not pending")
 
@@ -386,11 +388,8 @@ async def reject_master_request(
     return {"message": "Master request rejected"}
 
 
-async def list_masters(page: int, per_page: int, db: AsyncSession) -> dict:
-    query = select(MasterAccount).where(
-        MasterAccount.status.in_(["approved", "active"]),
-        MasterAccount.user_id.in_(platform_user_ids()),
-    )
+async def list_masters(page: int, per_page: int, db: AsyncSession, scope_ids=None) -> dict:
+    query = select(MasterAccount).where(MasterAccount.status.in_(["approved", "active"]), _in_pool(scope_ids))
     count_q = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_q)).scalar() or 0
 
@@ -505,7 +504,6 @@ async def update_master_settings(
     master = result.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="Master not found")
-    await assert_platform_client(master.user_id, db)
 
     if admin_commission_pct is not None:
         master.admin_commission_pct = Decimal(str(admin_commission_pct))
@@ -531,7 +529,6 @@ async def delete_master(
     master = result.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="Master not found")
-    await assert_platform_client(master.user_id, db)
 
     active_inv_q = await db.execute(
         select(func.count()).where(
@@ -589,7 +586,6 @@ async def master_transactions(
     master = master_q.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="Master not found")
-    await assert_platform_client(master.user_id, db)
     if not master.account_id:
         return {
             "items": [], "page": 1, "per_page": per_page, "total": 0, "pages": 0,

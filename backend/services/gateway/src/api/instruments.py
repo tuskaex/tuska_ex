@@ -10,6 +10,7 @@ from packages.common.src.redis_client import redis_client
 from packages.common.src.schemas import InstrumentResponse, TickData
 from packages.common.src.instrumentation import get_rate_limiter
 from packages.common.src.config import get_settings
+from packages.common.src.auth import get_optional_user_id
 from packages.common.src import bars_store, infoway_history, yahoo_history
 from ..services import instrument_service
 
@@ -142,16 +143,37 @@ async def get_symbol_market_status(symbol: str, db: AsyncSession = Depends(get_d
 
 @router.get("/prices/all")
 @_limiter.exempt
-async def get_all_prices():
+async def get_all_prices(
+    user_id=Depends(get_optional_user_id),
+    db: AsyncSession = Depends(get_db),
+):
     """Static path before /{symbol}/price so it is never captured as a symbol.
-    Exempt from rate limiting — clients poll this sub-second for live prices."""
-    return await instrument_service.get_all_prices()
+    Exempt from rate limiting — clients poll this sub-second for live prices.
+    A sub-broker's client gets their sub-broker's spread (tenant_quotes)."""
+    prices = await instrument_service.get_all_prices()
+    if user_id is not None:
+        from packages.common.src import tenant_quotes
+        owner = await tenant_quotes.owner_of_user(db, user_id)
+        if await tenant_quotes.owner_has_spreads(db, owner):
+            prices = [await tenant_quotes.rewrite_tick(db, owner, p) for p in prices]
+    return prices
 
 
 @router.get("/{symbol}/price", response_model=TickData)
 @_limiter.exempt
-async def get_price(symbol: str):
-    return await instrument_service.get_price(symbol=symbol)
+async def get_price(
+    symbol: str,
+    user_id=Depends(get_optional_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    tick = await instrument_service.get_price(symbol=symbol)
+    if user_id is not None:
+        from packages.common.src import tenant_quotes
+        owner = await tenant_quotes.owner_of_user(db, user_id)
+        if await tenant_quotes.owner_has_spreads(db, owner):
+            data = await tenant_quotes.rewrite_tick(db, owner, tick.model_dump())
+            tick = TickData(**data)
+    return tick
 
 
 async def _live_mid(sym: str) -> float | None:

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.common.src.models import BankAccount, Deposit
 from packages.common.src.admin_schemas import BankAccountIn, BankAccountOut
 from packages.common.src.path_safety import PathTraversalError, safe_join_under_base
+from packages.common.src.tenant_scope import admin_owner_id, owned_by
 from dependencies import write_audit_log
 
 
@@ -70,9 +71,24 @@ def _ensure_writable() -> Path:
     return UPLOAD_DIR
 
 
-async def list_bank_accounts(db: AsyncSession) -> list:
+async def _owned_bank(db: AsyncSession, bank_id: uuid.UUID, admin) -> BankAccount:
+    """The bank if it belongs to the caller's owner (sub-broker or platform), else 404."""
+    bank = (await db.execute(
+        select(BankAccount).where(
+            BankAccount.id == bank_id,
+            owned_by(BankAccount.owner_admin_id, admin_owner_id(admin)),
+        )
+    )).scalar_one_or_none()
+    if not bank:
+        raise HTTPException(status_code=404, detail="Bank account not found")
+    return bank
+
+
+async def list_bank_accounts(db: AsyncSession, admin) -> list:
     result = await db.execute(
-        select(BankAccount).order_by(BankAccount.rotation_order)
+        select(BankAccount)
+        .where(owned_by(BankAccount.owner_admin_id, admin_owner_id(admin)))
+        .order_by(BankAccount.rotation_order)
     )
     banks = result.scalars().all()
     return [
@@ -99,11 +115,13 @@ async def list_bank_accounts(db: AsyncSession) -> list:
 
 async def create_bank_account(
     body: BankAccountIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
+    admin_id = admin.id
     bank = BankAccount(
+        owner_admin_id=admin_owner_id(admin),
         account_name=body.account_name,
         account_number=body.account_number,
         bank_name=body.bank_name,
@@ -132,14 +150,12 @@ async def create_bank_account(
 async def update_bank_account(
     bank_id: uuid.UUID,
     body: BankAccountIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(BankAccount).where(BankAccount.id == bank_id))
-    bank = result.scalar_one_or_none()
-    if not bank:
-        raise HTTPException(status_code=404, detail="Bank account not found")
+    admin_id = admin.id
+    bank = await _owned_bank(db, bank_id, admin)
 
     old_values = {"bank_name": bank.bank_name, "account_number": bank.account_number}
 
@@ -203,14 +219,12 @@ def serve_qr_code(filename: str) -> FileResponse:
 
 async def delete_bank_account(
     bank_id: uuid.UUID,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(BankAccount).where(BankAccount.id == bank_id))
-    bank = result.scalar_one_or_none()
-    if not bank:
-        raise HTTPException(status_code=404, detail="Bank account not found")
+    admin_id = admin.id
+    bank = await _owned_bank(db, bank_id, admin)
 
     old_snapshot = {
         "bank_name": bank.bank_name,

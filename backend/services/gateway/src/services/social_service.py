@@ -421,14 +421,9 @@ async def start_copy(
         # NULL and downstream group lookups fall back to defaults. Best-effort:
         # if the Standard group is missing we still create the account (the
         # copy engine drives trades, not a manual order pipeline).
-        std_grp_q = await db.execute(
-            select(AccountGroup).where(
-                AccountGroup.name == "Standard",
-                AccountGroup.is_demo == False,  # noqa: E712
-                AccountGroup.is_active == True,  # noqa: E712
-            ).limit(1)
-        )
-        std_grp = std_grp_q.scalar_one_or_none()
+        from packages.common.src.account_groups import default_group
+        from packages.common.src.tenant_scope import client_owner_id
+        std_grp = await default_group(db, await client_owner_id(db, user_id), is_demo=False, name="Standard")
         investor_account = TradingAccount(
             user_id=user_id,
             account_group_id=std_grp.id if std_grp else None,

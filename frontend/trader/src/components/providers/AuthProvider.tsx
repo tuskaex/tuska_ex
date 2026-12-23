@@ -37,6 +37,8 @@ function isPublicPath(pathname: string | null | undefined): boolean {
    * cookie-session guard must not bounce it: a client-side push to
    * /auth/login rendered the web sign-in form inside the app's chart. */
   if (pathname.startsWith('/chart')) return true;
+  // A broker's own website (src/app/site): its clean URLs on their domain.
+  if (pathname === '/site' || pathname.startsWith('/site/') || pathname === '/account-types') return true;
   return isMarketingPath(pathname);
 }
 

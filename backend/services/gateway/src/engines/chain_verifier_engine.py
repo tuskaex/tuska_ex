@@ -29,9 +29,10 @@ import logging
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.common.src.deposit_bonus import apply_deposit_bonuses
 from packages.common.src.database import AsyncSessionLocal
 from packages.common.src.models import (
     Deposit, User, Transaction, BonusOffer, AdminDepositWallet,
@@ -125,13 +126,26 @@ async def _verify_one(deposit_id) -> None:
             logger.warning("no verifier for network=%s deposit=%s", net, deposit.id)
             return
 
-        wallet = (await db.execute(
-            select(AdminDepositWallet).where(
-                AdminDepositWallet.network == net,
-                AdminDepositWallet.asset == "USDT",
-                AdminDepositWallet.is_active == True,  # noqa: E712
-            ).limit(1)
-        )).scalar_one_or_none()
+        # The address this deposit was shown (its sub-broker's or the
+        # platform's), not whichever wallet is active now. Legacy rows without
+        # one fall back to the platform's active wallet.
+        if deposit.crypto_address:
+            wallet = (await db.execute(
+                select(AdminDepositWallet).where(
+                    AdminDepositWallet.network == net,
+                    AdminDepositWallet.asset == "USDT",
+                    func.lower(AdminDepositWallet.address) == deposit.crypto_address.strip().lower(),
+                ).order_by(AdminDepositWallet.is_active.desc(), AdminDepositWallet.created_at.desc()).limit(1)
+            )).scalars().first()
+        else:
+            wallet = (await db.execute(
+                select(AdminDepositWallet).where(
+                    AdminDepositWallet.network == net,
+                    AdminDepositWallet.asset == "USDT",
+                    AdminDepositWallet.is_active == True,  # noqa: E712
+                    AdminDepositWallet.owner_admin_id.is_(None),
+                ).limit(1)
+            )).scalar_one_or_none()
         if not wallet:
             logger.warning(
                 "no active admin wallet for network=%s deposit=%s — flagging",
@@ -278,41 +292,7 @@ async def _credit_deposit(db: AsyncSession, deposit: Deposit) -> None:
     ))
 
     # Bonus offer application — same shape as oxapay path.
-    bonus_msg = ""
-    applied_bonuses: list[tuple[str, Decimal]] = []
-    now = datetime.utcnow()
-    offers_q = await db.execute(
-        select(BonusOffer).where(
-            BonusOffer.is_active == True,  # noqa: E712
-            BonusOffer.bonus_type.in_(["deposit", "welcome"]),
-            BonusOffer.min_deposit <= deposit.amount,
-        )
-    )
-    for offer in offers_q.scalars().all():
-        if offer.starts_at and offer.starts_at > now:
-            continue
-        if offer.expires_at and offer.expires_at < now:
-            continue
-        if offer.percentage and offer.percentage > 0:
-            bonus_amount = deposit.amount * offer.percentage / Decimal("100")
-        elif offer.fixed_amount and offer.fixed_amount > 0:
-            bonus_amount = offer.fixed_amount
-        else:
-            continue
-        if offer.max_bonus and bonus_amount > offer.max_bonus:
-            bonus_amount = offer.max_bonus
-
-        user.main_wallet_balance = (user.main_wallet_balance or Decimal("0")) + bonus_amount
-        db.add(Transaction(
-            user_id=deposit.user_id,
-            account_id=None,
-            type="bonus",
-            amount=bonus_amount,
-            balance_after=user.main_wallet_balance,
-            description=f"Bonus: {offer.name} ({offer.percentage or 0}%)",
-        ))
-        bonus_msg = f" + ${float(bonus_amount):.2f} bonus ({offer.name})"
-        applied_bonuses.append((offer.name, bonus_amount))
+    bonus_msg, applied_bonuses = await apply_deposit_bonuses(db, user_row=user, deposit=deposit)
 
     try:
         await notify.create_notification(

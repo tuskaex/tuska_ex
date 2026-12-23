@@ -193,6 +193,14 @@ def to_profile(row: User) -> dict:
         "support_whatsapp": row.support_whatsapp,
         "brand_color": row.brand_color,
         "admin_color": row.admin_color,
+        "website_enabled": bool(getattr(row, "website_enabled", False)),
+        "company_legal_name": row.company_legal_name,
+        "company_address": row.company_address,
+        "website_headline": row.website_headline,
+        "website_subheadline": row.website_subheadline,
+        "website_about": row.website_about,
+        "website_template": row.website_template,
+        "website_seed": row.website_seed,
         "smtp_host": row.smtp_host,
         "smtp_port": row.smtp_port,
         "smtp_user": row.smtp_user,
@@ -314,7 +322,10 @@ def to_public_payload(owner: User | None) -> dict:
     if owner is None:
         return {"brand_name": None, "logo_url": None,
                 "support_email": None, "support_whatsapp": None,
-                "brand_color": None, "admin_color": None}
+                "brand_color": None, "admin_color": None,
+                "website_enabled": False, "company_legal_name": None, "company_address": None,
+                "website_headline": None, "website_subheadline": None, "website_about": None,
+                "website_template": None, "website_seed": None}
     return {
         "brand_name": owner.brand_name,
         "logo_url": owner.logo_url,
@@ -322,6 +333,15 @@ def to_public_payload(owner: User | None) -> dict:
         "support_whatsapp": owner.support_whatsapp,
         "brand_color": owner.brand_color,
         "admin_color": owner.admin_color,
+        # The website's footer, contact and legal pages name these.
+        "website_enabled": bool(getattr(owner, "website_enabled", False)),
+        "company_legal_name": owner.company_legal_name,
+        "company_address": owner.company_address,
+        "website_headline": owner.website_headline,
+        "website_subheadline": owner.website_subheadline,
+        "website_about": owner.website_about,
+        "website_template": owner.website_template,
+        "website_seed": owner.website_seed,
     }
 
 
@@ -337,6 +357,9 @@ async def tenant_public_payload(owner: User | None, db: AsyncSession) -> dict:
     # Whether this host belongs to a live broker at all. The apps serve nothing
     # on a domain whose broker was deleted or suspended.
     payload["active"] = owner is not None
+    # Their public code: the broker's website names its desktop-terminal
+    # download after it, and the installer reads it back (desk_terminal).
+    payload["public_code"] = (await ensure_public_code(owner, db)) if owner is not None else None
     if owner is not None and not payload["logo_url"]:
         platform = await find_platform_brand(db)
         if platform is not None and platform.logo_url:
@@ -345,6 +368,33 @@ async def tenant_public_payload(owner: User | None, db: AsyncSession) -> dict:
 
 
 # ─── Write ───────────────────────────────────────────────────────────────
+
+# Designs of the sub-broker website template (trader app src/site/themes.ts).
+WEBSITE_TEMPLATES = ("light", "dark", "bold", "minimal", "soft", "corporate")
+
+
+async def next_website_seed(db: AsyncSession) -> int:
+    """A website variant number no broker has had before. Unique numbers give
+    unique sites (ux_users_website_seed enforces it among current brokers).
+
+    From a sequence (0085), not max+1: with max+1 a deleted broker's number
+    went to the next new one, and the new broker's site came out word for
+    word the deleted broker's (HighTrade -> tradersx.us). Kept above the
+    current maximum in case a number was ever set by hand.
+    """
+    from sqlalchemy import func, text
+    top = int((await db.execute(select(func.max(User.website_seed)))).scalar() or 0)
+    try:
+        # Savepoint: before 0085 has run the sequence is missing, and the
+        # failed statement must not abort the caller's transaction.
+        async with db.begin_nested():
+            n = int((await db.execute(text("SELECT nextval('users_website_seed_seq')"))).scalar())
+    except Exception:
+        return top + 1
+    if n <= top:
+        n = top + 1
+        await db.execute(text("SELECT setval('users_website_seed_seq', :n)"), {"n": n})
+    return n
 
 _HEX_COLOR = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
@@ -376,6 +426,14 @@ async def update_branding(
     support_whatsapp: str | None, db: AsyncSession, owner: User | None = None,
     brand_color: str | None = None,
     admin_color: str | None = None,
+    website_enabled: bool | None = None,
+    company_legal_name: str | None = None,
+    company_address: str | None = None,
+    website_headline: str | None = None,
+    website_subheadline: str | None = None,
+    website_about: str | None = None,
+    website_template: str | None = None,
+    website_reshuffle: bool | None = None,
 ) -> dict:
     """`admin` is who is asking; `owner` is whose row is written.
 
@@ -391,8 +449,10 @@ async def update_branding(
         target,
         setting=any(
             v is not None and v.strip()
-            for v in (brand_name, support_email, support_whatsapp, brand_color, admin_color)
-        ),
+            for v in (brand_name, support_email, support_whatsapp, brand_color, admin_color,
+                      company_legal_name, company_address,
+                      website_headline, website_subheadline, website_about, website_template)
+        ) or bool(website_enabled) or bool(website_reshuffle),
     )
 
     # Empty string clears; None (field absent) leaves the value alone.
@@ -406,6 +466,27 @@ async def update_branding(
         target.brand_color = normalize_brand_color(brand_color)
     if admin_color is not None:
         target.admin_color = normalize_brand_color(admin_color)
+    if website_enabled is not None:
+        target.website_enabled = bool(website_enabled)
+    if company_legal_name is not None:
+        target.company_legal_name = company_legal_name.strip()[:200] or None
+    if company_address is not None:
+        target.company_address = company_address.strip()[:1000] or None
+    if website_headline is not None:
+        target.website_headline = website_headline.strip()[:120] or None
+    if website_subheadline is not None:
+        target.website_subheadline = website_subheadline.strip()[:300] or None
+    if website_about is not None:
+        target.website_about = website_about.strip()[:3000] or None
+    if website_template is not None:
+        t = website_template.strip().lower()
+        if t and t not in WEBSITE_TEMPLATES:
+            raise HTTPException(status_code=400, detail=f"Website design must be one of: {', '.join(WEBSITE_TEMPLATES)}")
+        target.website_template = t or None
+    # Every broker's site gets its own variant number: on first switch-on, and
+    # a fresh one when the platform owner asks for a new content mix.
+    if website_reshuffle or (target.website_enabled and target.website_seed is None):
+        target.website_seed = await next_website_seed(db)
 
     await db.commit()
     return to_profile(target)

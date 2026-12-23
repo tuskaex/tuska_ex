@@ -2,6 +2,12 @@
 import uuid
 import secrets
 import string
+from packages.common.src.tenant_scope import owned_by
+from packages.common.src.ib_commission import (
+    default_plan_for, mlm_key, get_commission_mode, get_self_commission, ib_rate_per_lot,
+    rate_chain_error, COMMISSION_MODES,
+)
+from packages.common.src.tenant_scope import client_owner_id
 from decimal import Decimal
 from datetime import datetime
 
@@ -21,14 +27,18 @@ from packages.common.src.admin_schemas import (
     MLMConfigOut, MLMConfigIn, UpdateIBCommissionIn, RejectIBIn,
     IBCommissionPlanOut, IBCommissionPlanIn,
 )
-from dependencies import write_audit_log, platform_user_ids, assert_platform_client
+from dependencies import write_audit_log
+
+
+def _pool(column, scope_ids):
+    """Restrict to the caller's pool (None = no restriction)."""
+    return column.in_(scope_ids) if scope_ids is not None else True
 
 
 async def list_ib_applications(
-    page: int, per_page: int, status_filter: str | None, db: AsyncSession,
+    page: int, per_page: int, status_filter: str | None, db: AsyncSession, scope_ids=None,
 ):
-    # Platform-only section: a sub-broker's clients are theirs, never listed here.
-    query = select(IBApplication).where(IBApplication.user_id.in_(platform_user_ids()))
+    query = select(IBApplication).where(_pool(IBApplication.user_id, scope_ids))
     if status_filter:
         query = query.where(IBApplication.status == status_filter)
 
@@ -65,7 +75,6 @@ async def approve_ib_application(
     app = result.scalar_one_or_none()
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
-    await assert_platform_client(app.user_id, db)
     if app.status != "pending":
         raise HTTPException(status_code=400, detail="Application is not pending")
 
@@ -80,10 +89,7 @@ async def approve_ib_application(
 
     referral_code = "IB" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
 
-    default_plan_q = await db.execute(
-        select(IBCommissionPlan).where(IBCommissionPlan.is_default == True)
-    )
-    default_plan = default_plan_q.scalar_one_or_none()
+    default_plan = await default_plan_for(db, user.assigned_admin_id if user else None)
 
     # Auto-detect parent IB: if this user was referred by an IB, link as child
     parent_ib_id = None
@@ -126,7 +132,6 @@ async def reject_ib_application(
     app = result.scalar_one_or_none()
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
-    await assert_platform_client(app.user_id, db)
     if app.status != "pending":
         raise HTTPException(status_code=400, detail="Application is not pending")
 
@@ -143,10 +148,8 @@ async def reject_ib_application(
     return {"message": "IB application rejected"}
 
 
-async def list_ib_agents(page: int, per_page: int, db: AsyncSession):
-    query = select(IBProfile).where(
-        IBProfile.is_active == True, IBProfile.user_id.in_(platform_user_ids()),
-    )
+async def list_ib_agents(page: int, per_page: int, db: AsyncSession, scope_ids=None):
+    query = select(IBProfile).where(IBProfile.is_active == True, _pool(IBProfile.user_id, scope_ids))
     count_q = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_q)).scalar() or 0
 
@@ -164,6 +167,9 @@ async def list_ib_agents(page: int, per_page: int, db: AsyncSession):
         )
         ref_count = ref_count_q.scalar() or 0
 
+        parent = await db.get(IBProfile, p.parent_ib_id) if p.parent_ib_id else None
+        parent_user = await db.get(User, parent.user_id) if parent else None
+
         items.append(IBProfileOut(
             id=str(p.id),
             user_id=str(p.user_id),
@@ -180,6 +186,11 @@ async def list_ib_agents(page: int, per_page: int, db: AsyncSession):
             user_email=user.email if user else None,
             user_name=f"{user.first_name or ''} {user.last_name or ''}".strip() if user else None,
             referral_count=ref_count,
+            effective_rate_per_lot=float(await ib_rate_per_lot(db, p)),
+            parent_name=(
+                f"{parent_user.first_name or ''} {parent_user.last_name or ''}".strip() or parent_user.email
+            ) if parent_user else None,
+            parent_referral_code=parent.referral_code if parent else None,
         ))
 
     return PaginatedResponse(items=items, total=total, page=page, per_page=per_page)
@@ -193,7 +204,6 @@ async def update_ib_commission(
     profile = result.scalar_one_or_none()
     if not profile:
         raise HTTPException(status_code=404, detail="IB profile not found")
-    await assert_platform_client(profile.user_id, db)
 
     old_values = {
         "commission_plan_id": str(profile.commission_plan_id) if profile.commission_plan_id else None,
@@ -221,6 +231,12 @@ async def update_ib_commission(
         "custom_commission_per_trade": float(profile.custom_commission_per_trade) if profile.custom_commission_per_trade else None,
     }
 
+    if await get_commission_mode(db, await client_owner_id(db, profile.user_id)) == "difference":
+        err = await rate_chain_error(db, profile, await ib_rate_per_lot(db, profile))
+        if err:
+            await db.rollback()
+            raise HTTPException(status_code=400, detail=err)
+
     await write_audit_log(
         db, admin_id, "update_ib_commission", "ib_profile", agent_id,
         old_values=old_values, new_values=new_values,
@@ -238,7 +254,6 @@ async def reject_active_ib(
     profile = result.scalar_one_or_none()
     if not profile:
         raise HTTPException(status_code=404, detail="IB profile not found")
-    await assert_platform_client(profile.user_id, db)
 
     profile.is_active = False
     profile.rejection_reason = body.reason
@@ -259,8 +274,12 @@ async def reject_active_ib(
     return {"message": "IB rejected successfully"}
 
 
-async def list_commission_plans(db: AsyncSession) -> dict:
-    result = await db.execute(select(IBCommissionPlan).order_by(IBCommissionPlan.is_default.desc(), IBCommissionPlan.created_at.desc()))
+async def list_commission_plans(db: AsyncSession, owner=None) -> dict:
+    result = await db.execute(
+        select(IBCommissionPlan)
+        .where(owned_by(IBCommissionPlan.owner_admin_id, owner))
+        .order_by(IBCommissionPlan.is_default.desc(), IBCommissionPlan.created_at.desc())
+    )
     plans = result.scalars().all()
     items = [IBCommissionPlanOut(
         id=str(p.id),
@@ -277,16 +296,38 @@ async def list_commission_plans(db: AsyncSession) -> dict:
     return {"items": items}
 
 
+def _check_mlm_split(split) -> None:
+    """A plan's MLM split must pay someone and not more than 100%.
+
+    L1 is the IB who referred the client. A split of all zeros pays nobody,
+    not even that IB, which admins set by mistake thinking the levels only
+    covered the IBs above.
+    """
+    try:
+        total = sum(float(x or 0) for x in (split or []))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="MLM levels must be numbers")
+    if total <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="MLM levels total 0% - no IB would be paid. Set L1 (the IB who referred the client) above 0.",
+        )
+    if total > 100:
+        raise HTTPException(status_code=400, detail="MLM levels total cannot exceed 100%")
+
+
 async def create_commission_plan(
-    body: IBCommissionPlanIn, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession,
+    body: IBCommissionPlanIn, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession, owner=None,
 ) -> dict:
+    _check_mlm_split(body.mlm_distribution)
     if body.is_default:
-        result = await db.execute(select(IBCommissionPlan).where(IBCommissionPlan.is_default == True))
-        existing_default = result.scalar_one_or_none()
-        if existing_default:
+        result = await db.execute(select(IBCommissionPlan).where(
+            IBCommissionPlan.is_default == True, owned_by(IBCommissionPlan.owner_admin_id, owner)))
+        for existing_default in result.scalars().all():
             existing_default.is_default = False
 
     plan = IBCommissionPlan(
+        owner_admin_id=owner,
         name=body.name,
         is_default=body.is_default,
         commission_per_lot=body.commission_per_lot,
@@ -309,16 +350,19 @@ async def create_commission_plan(
 
 async def update_commission_plan(
     plan_id: uuid.UUID, body: IBCommissionPlanIn,
-    admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession,
+    admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession, owner=None,
 ) -> dict:
-    result = await db.execute(select(IBCommissionPlan).where(IBCommissionPlan.id == plan_id))
+    result = await db.execute(select(IBCommissionPlan).where(
+        IBCommissionPlan.id == plan_id, owned_by(IBCommissionPlan.owner_admin_id, owner)))
     plan = result.scalar_one_or_none()
     if not plan:
         raise HTTPException(status_code=404, detail="Commission plan not found")
+    _check_mlm_split(body.mlm_distribution)
 
     if body.is_default and not plan.is_default:
-        existing_q = await db.execute(select(IBCommissionPlan).where(IBCommissionPlan.is_default == True))
-        existing_default = existing_q.scalar_one_or_none()
+        existing_q = await db.execute(select(IBCommissionPlan).where(
+            IBCommissionPlan.is_default == True, owned_by(IBCommissionPlan.owner_admin_id, owner)))
+        existing_default = existing_q.scalars().first()
         if existing_default:
             existing_default.is_default = False
 
@@ -341,9 +385,10 @@ async def update_commission_plan(
 
 
 async def delete_commission_plan(
-    plan_id: uuid.UUID, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession,
+    plan_id: uuid.UUID, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession, owner=None,
 ) -> dict:
-    result = await db.execute(select(IBCommissionPlan).where(IBCommissionPlan.id == plan_id))
+    result = await db.execute(select(IBCommissionPlan).where(
+        IBCommissionPlan.id == plan_id, owned_by(IBCommissionPlan.owner_admin_id, owner)))
     plan = result.scalar_one_or_none()
     if not plan:
         raise HTTPException(status_code=404, detail="Commission plan not found")
@@ -361,28 +406,30 @@ async def delete_commission_plan(
     return {"message": "Commission plan deleted successfully"}
 
 
-async def get_mlm_config(db: AsyncSession):
-    levels_q = await db.execute(
-        select(SystemSetting).where(SystemSetting.key == "mlm_levels")
-    )
-    levels_setting = levels_q.scalar_one_or_none()
+async def _mlm_setting(db: AsyncSession, name: str, owner):
+    row = (await db.execute(select(SystemSetting).where(SystemSetting.key == mlm_key(name, owner)))).scalar_one_or_none()
+    if row is None and owner is not None:
+        row = (await db.execute(select(SystemSetting).where(SystemSetting.key == name))).scalar_one_or_none()
+    return row
 
-    dist_q = await db.execute(
-        select(SystemSetting).where(SystemSetting.key == "mlm_distribution")
-    )
-    dist_setting = dist_q.scalar_one_or_none()
+
+async def get_mlm_config(db: AsyncSession, owner=None):
+    levels_setting = await _mlm_setting(db, "mlm_levels", owner)
+    dist_setting = await _mlm_setting(db, "mlm_distribution", owner)
 
     return MLMConfigOut(
         mlm_levels=int(levels_setting.value) if levels_setting else 5,
         mlm_distribution=dist_setting.value if dist_setting else [40, 25, 15, 10, 10],
+        commission_mode=await get_commission_mode(db, owner),
+        self_commission=await get_self_commission(db, owner),
     )
 
 
 async def update_mlm_config(
-    body: MLMConfigIn, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession,
+    body: MLMConfigIn, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession, owner=None,
 ) -> dict:
     levels_q = await db.execute(
-        select(SystemSetting).where(SystemSetting.key == "mlm_levels")
+        select(SystemSetting).where(SystemSetting.key == mlm_key("mlm_levels", owner))
     )
     levels_setting = levels_q.scalar_one_or_none()
     if levels_setting:
@@ -391,13 +438,13 @@ async def update_mlm_config(
         levels_setting.updated_at = datetime.utcnow()
     else:
         db.add(SystemSetting(
-            key="mlm_levels", value=body.mlm_levels,
+            key=mlm_key("mlm_levels", owner), value=body.mlm_levels,
             description="Number of MLM levels for IB",
             updated_by=admin_id,
         ))
 
     dist_q = await db.execute(
-        select(SystemSetting).where(SystemSetting.key == "mlm_distribution")
+        select(SystemSetting).where(SystemSetting.key == mlm_key("mlm_distribution", owner))
     )
     dist_setting = dist_q.scalar_one_or_none()
     if dist_setting:
@@ -406,14 +453,48 @@ async def update_mlm_config(
         dist_setting.updated_at = datetime.utcnow()
     else:
         db.add(SystemSetting(
-            key="mlm_distribution", value=body.mlm_distribution,
+            key=mlm_key("mlm_distribution", owner), value=body.mlm_distribution,
             description="MLM distribution per level (%)",
             updated_by=admin_id,
         ))
 
+    if body.commission_mode is not None:
+        if body.commission_mode not in COMMISSION_MODES:
+            raise HTTPException(status_code=400, detail="commission_mode must be 'percentage' or 'difference'")
+        mode_setting = (await db.execute(
+            select(SystemSetting).where(SystemSetting.key == mlm_key("ib_commission_mode", owner))
+        )).scalar_one_or_none()
+        if mode_setting:
+            mode_setting.value = body.commission_mode
+            mode_setting.updated_by = admin_id
+            mode_setting.updated_at = datetime.utcnow()
+        else:
+            db.add(SystemSetting(
+                key=mlm_key("ib_commission_mode", owner), value=body.commission_mode,
+                description="IB commission mode: percentage split or rate difference",
+                updated_by=admin_id,
+            ))
+
+    if body.self_commission is not None:
+        self_setting = (await db.execute(
+            select(SystemSetting).where(SystemSetting.key == mlm_key("ib_self_commission", owner))
+        )).scalar_one_or_none()
+        if self_setting:
+            self_setting.value = bool(body.self_commission)
+            self_setting.updated_by = admin_id
+            self_setting.updated_at = datetime.utcnow()
+        else:
+            db.add(SystemSetting(
+                key=mlm_key("ib_self_commission", owner), value=bool(body.self_commission),
+                description="IBs earn commission on their own trades",
+                updated_by=admin_id,
+            ))
+
     await write_audit_log(
         db, admin_id, "update_mlm_config", "system_setting", None,
-        new_values={"mlm_levels": body.mlm_levels, "mlm_distribution": body.mlm_distribution},
+        new_values={"mlm_levels": body.mlm_levels, "mlm_distribution": body.mlm_distribution,
+                    "commission_mode": body.commission_mode,
+                    "self_commission": body.self_commission},
         ip_address=ip_address,
     )
     await db.commit()
@@ -421,11 +502,11 @@ async def update_mlm_config(
 
 
 async def list_sub_broker_applications(
-    page: int, per_page: int, status_filter: str | None, db: AsyncSession,
+    page: int, per_page: int, status_filter: str | None, db: AsyncSession, scope_ids=None,
 ):
     query = select(IBApplication).where(
         IBApplication.application_data["type"].as_string() == "sub_broker",
-        IBApplication.user_id.in_(platform_user_ids()),
+        _pool(IBApplication.user_id, scope_ids),
     )
     if status_filter:
         query = query.where(IBApplication.status == status_filter)
@@ -461,7 +542,6 @@ async def approve_sub_broker(
     app = result.scalar_one_or_none()
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
-    await assert_platform_client(app.user_id, db)
     if app.status != "pending":
         raise HTTPException(status_code=400, detail="Application is not pending")
 
@@ -498,7 +578,6 @@ async def reject_sub_broker(
     app = result.scalar_one_or_none()
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
-    await assert_platform_client(app.user_id, db)
     if app.status != "pending":
         raise HTTPException(status_code=400, detail="Not pending")
 
@@ -515,11 +594,8 @@ async def reject_sub_broker(
     return {"message": "Sub-broker rejected"}
 
 
-async def list_sub_brokers(page: int, per_page: int, db: AsyncSession):
-    query = select(User).where(
-        User.role == "sub_broker", User.status == "active",
-        User.id.in_(platform_user_ids()),
-    )
+async def list_sub_brokers(page: int, per_page: int, db: AsyncSession, scope_ids=None):
+    query = select(User).where(User.role == "sub_broker", User.status == "active", _pool(User.id, scope_ids))
     count_q = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_q)).scalar() or 0
 
@@ -564,7 +640,6 @@ async def set_parent_ib(
     ib = result.scalar_one_or_none()
     if not ib:
         raise HTTPException(status_code=404, detail="IB not found")
-    await assert_platform_client(ib.user_id, db)
 
     old_parent = str(ib.parent_ib_id) if ib.parent_ib_id else None
 
@@ -575,7 +650,6 @@ async def set_parent_ib(
         parent = parent_q.scalar_one_or_none()
         if not parent:
             raise HTTPException(status_code=404, detail="Parent IB not found")
-        await assert_platform_client(parent.user_id, db)
         # Circular check
         check = parent
         for _ in range(20):
@@ -587,6 +661,15 @@ async def set_parent_ib(
             check = chk_q.scalar_one_or_none()
             if not check:
                 break
+        if await get_commission_mode(db, await client_owner_id(db, ib.user_id)) == "difference":
+            child_rate = await ib_rate_per_lot(db, ib)
+            parent_rate = await ib_rate_per_lot(db, parent)
+            if child_rate > parent_rate:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"This IB's rate (${child_rate:.2f}/lot) is above the new parent's "
+                            f"(${parent_rate:.2f}/lot). Lower this IB's rate first."),
+                )
         ib.parent_ib_id = parent_ib_id
         ib.level = (parent.level or 1) + 1
     else:
@@ -610,8 +693,6 @@ async def move_user_to_ib(
     new_ib = ib_q.scalar_one_or_none()
     if not new_ib:
         raise HTTPException(status_code=404, detail="Target IB not found")
-    await assert_platform_client(new_ib.user_id, db)
-    await assert_platform_client(user_id, db)
 
     ref_q = await db.execute(select(Referral).where(Referral.referred_id == user_id))
     referral = ref_q.scalar_one_or_none()
@@ -631,20 +712,17 @@ async def move_user_to_ib(
     return {"message": "User moved", "user_id": str(user_id), "new_ib_referral_code": new_ib.referral_code}
 
 
-async def get_ib_tree(ib_id: uuid.UUID | None, db: AsyncSession) -> list[dict]:
+async def get_ib_tree(ib_id: uuid.UUID | None, db: AsyncSession, scope_ids=None) -> list[dict]:
     """Full IB hierarchy tree. ib_id=None returns all root IBs."""
     if ib_id:
         root_q = await db.execute(select(IBProfile).where(IBProfile.id == ib_id))
         root = root_q.scalar_one_or_none()
-        if root:
-            await assert_platform_client(root.user_id, db)
         return [await _build_ib_node(root, db)] if root else []
     roots_q = await db.execute(
         select(IBProfile).where(
             IBProfile.parent_ib_id.is_(None), IBProfile.is_active == True,
-            IBProfile.user_id.in_(platform_user_ids()),
-        )
-        .order_by(IBProfile.created_at))
+            _pool(IBProfile.user_id, scope_ids),
+        ).order_by(IBProfile.created_at))
     return [await _build_ib_node(r, db) for r in roots_q.scalars().all()]
 
 
@@ -657,10 +735,7 @@ async def _build_ib_node(ib, db: AsyncSession, depth: int = 0) -> dict:
         select(func.count(Referral.id)).where(Referral.ib_profile_id == ib.id)
     )).scalar() or 0
     children_q = await db.execute(
-        select(IBProfile).where(
-            IBProfile.parent_ib_id == ib.id, IBProfile.is_active == True,
-            IBProfile.user_id.in_(platform_user_ids()),
-        ))
+        select(IBProfile).where(IBProfile.parent_ib_id == ib.id, IBProfile.is_active == True))
     children = children_q.scalars().all()
     return {
         "id": str(ib.id), "user_id": str(ib.user_id),
@@ -672,14 +747,14 @@ async def _build_ib_node(ib, db: AsyncSession, depth: int = 0) -> dict:
     }
 
 
-async def get_unassigned_users(page: int, per_page: int, db: AsyncSession) -> dict:
+async def get_unassigned_users(page: int, per_page: int, db: AsyncSession, scope_ids=None) -> dict:
     """Users who are not referred under any active IB."""
     from sqlalchemy import not_, exists
     subq = select(Referral.referred_id).where(Referral.ib_profile_id.isnot(None)).scalar_subquery()
     query = select(User).where(
-        User.role.notin_(["ib", "sub_broker", "admin", "super_admin", "employee"]),
+        User.role.notin_(["ib", "sub_broker", "admin", "super_admin", "employee", "sub_admin"]),
         not_(User.id.in_(subq)),
-        User.id.in_(platform_user_ids()),
+        _pool(User.id, scope_ids),
     )
     total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar() or 0
     result = await db.execute(
@@ -698,14 +773,11 @@ async def get_unassigned_users(page: int, per_page: int, db: AsyncSession) -> di
 
 async def get_ib_referrals(ib_id: uuid.UUID, page: int, per_page: int, db: AsyncSession) -> dict:
     """Traders referred by a specific IB with commission data."""
-    ib_owner = (await db.execute(select(IBProfile.user_id).where(IBProfile.id == ib_id))).scalar_one_or_none()
-    await assert_platform_client(ib_owner, db)
-    in_pool = Referral.referred_id.in_(platform_user_ids())
     total = (await db.execute(
-        select(func.count(Referral.id)).where(Referral.ib_profile_id == ib_id, in_pool)
+        select(func.count(Referral.id)).where(Referral.ib_profile_id == ib_id)
     )).scalar() or 0
     refs = await db.execute(
-        select(Referral).where(Referral.ib_profile_id == ib_id, in_pool)
+        select(Referral).where(Referral.ib_profile_id == ib_id)
         .order_by(Referral.created_at.desc()).offset((page - 1) * per_page).limit(per_page))
     items = []
     for r in refs.scalars().all():
@@ -736,8 +808,6 @@ async def get_ib_commissions(
 ) -> dict:
     """Per-IB commission history. Each row is one IBCommission payout (one MLM-level slice
     of one trade). Joined with the source trader's email so admins can see who generated it."""
-    ib_owner = (await db.execute(select(IBProfile.user_id).where(IBProfile.id == ib_id))).scalar_one_or_none()
-    await assert_platform_client(ib_owner, db)
     query = select(IBCommission).where(IBCommission.ib_id == ib_id)
     if status_filter:
         query = query.where(IBCommission.status == status_filter)
@@ -801,16 +871,15 @@ async def get_ib_commissions(
 
 # ─── Copy-Trade Master Management ──────────────────────────────
 
-async def list_masters(page: int, per_page: int, db: AsyncSession) -> dict:
+async def list_masters(page: int, per_page: int, db: AsyncSession, scope_ids=None) -> dict:
     """List all copy-trade masters (signal_provider, pamm, mamm) with stats."""
-    in_pool = MasterAccount.user_id.in_(platform_user_ids())
-    count_q = await db.execute(select(func.count(MasterAccount.id)).where(in_pool))
+    count_q = await db.execute(select(func.count(MasterAccount.id)).where(_pool(MasterAccount.user_id, scope_ids)))
     total = count_q.scalar() or 0
 
     result = await db.execute(
         select(MasterAccount, User.first_name, User.last_name, User.email)
         .join(User, MasterAccount.user_id == User.id)
-        .where(in_pool)
+        .where(_pool(MasterAccount.user_id, scope_ids))
         .order_by(MasterAccount.created_at.desc())
         .offset((page - 1) * per_page).limit(per_page)
     )
@@ -872,7 +941,6 @@ async def delete_master(
     master = master_q.scalar_one_or_none()
     if not master:
         raise HTTPException(status_code=404, detail="Master not found")
-    await assert_platform_client(master.user_id, db)
 
     master_acct = await db.get(TradingAccount, master.account_id) if master.account_id else None
     master_user = await db.get(User, master.user_id)

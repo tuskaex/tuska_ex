@@ -59,6 +59,8 @@ class IBCommissionPlan(Base):
     cpa_per_deposit = Column(Numeric(18, 8), default=0)
     mlm_levels = Column(Integer, default=5)
     mlm_distribution = Column(JSONB, default=[40, 25, 15, 10, 10])
+    # NULL = a platform plan; otherwise the sub-broker whose IBs it applies to.
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 

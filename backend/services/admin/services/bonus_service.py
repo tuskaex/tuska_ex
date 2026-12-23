@@ -8,11 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.src.models import BonusOffer, UserBonus, User
 from packages.common.src.admin_schemas import BonusOfferIn, BonusOfferOut, UserBonusOut, PaginatedResponse
-from dependencies import write_audit_log, platform_user_ids
+from dependencies import write_audit_log, scope_user_ids
+from packages.common.src.tenant_scope import admin_owner_id, owned_by
 
 
-async def list_bonus_offers(db: AsyncSession) -> list:
-    result = await db.execute(select(BonusOffer).order_by(BonusOffer.created_at.desc()))
+async def list_bonus_offers(db: AsyncSession, admin) -> list:
+    result = await db.execute(
+        select(BonusOffer)
+        .where(owned_by(BonusOffer.owner_admin_id, admin_owner_id(admin)))
+        .order_by(BonusOffer.created_at.desc())
+    )
     offers = result.scalars().all()
     return [
         BonusOfferOut(
@@ -36,11 +41,13 @@ async def list_bonus_offers(db: AsyncSession) -> list:
 
 async def create_bonus_offer(
     body: BonusOfferIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
+    admin_id = admin.id
     offer = BonusOffer(
+        owner_admin_id=admin_owner_id(admin),
         name=body.name,
         bonus_type=body.bonus_type,
         percentage=Decimal(str(body.percentage)) if body.percentage else None,
@@ -68,11 +75,15 @@ async def create_bonus_offer(
 async def update_bonus_offer(
     offer_id: uuid.UUID,
     body: BonusOfferIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(BonusOffer).where(BonusOffer.id == offer_id))
+    admin_id = admin.id
+    result = await db.execute(select(BonusOffer).where(
+        BonusOffer.id == offer_id,
+        owned_by(BonusOffer.owner_admin_id, admin_owner_id(admin)),
+    ))
     offer = result.scalar_one_or_none()
     if not offer:
         raise HTTPException(status_code=404, detail="Bonus offer not found")
@@ -105,9 +116,9 @@ async def list_user_bonuses(
     page: int,
     per_page: int,
     db: AsyncSession,
+    admin,
 ) -> PaginatedResponse:
-    # A sub-broker's clients' bonuses are theirs; the platform lists its own.
-    query = select(UserBonus).where(UserBonus.user_id.in_(platform_user_ids()))
+    query = select(UserBonus).where(UserBonus.user_id.in_(scope_user_ids(admin)))
     count_q = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_q)).scalar() or 0
 

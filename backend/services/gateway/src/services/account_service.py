@@ -111,11 +111,14 @@ async def list_openable_account_groups(
         want_demo = True
     else:
         want_demo = (requested_type or "").strip().lower() == "demo"
+    from packages.common.src.account_groups import groups_criterion
     result = await db.execute(
         select(AccountGroup)
         .where(
             AccountGroup.is_active == True,
             AccountGroup.is_demo == want_demo,
+            # The sub-broker's own account types if they have any, else the platform's.
+            await groups_criterion(db, user.assigned_admin_id, want_demo),
         )
         .order_by(AccountGroup.name)
     )
@@ -160,11 +163,14 @@ async def open_live_account(
     else:
         user_is_demo = bool(getattr(req, "is_demo", False) or False)
 
+    from packages.common.src.account_groups import groups_criterion
     gq = await db.execute(
         select(AccountGroup).where(
             AccountGroup.id == req.account_group_id,
             AccountGroup.is_active == True,
             AccountGroup.is_demo == user_is_demo,
+            # Only a type this client is offered (their sub-broker's or the platform's).
+            await groups_criterion(db, user.assigned_admin_id, user_is_demo),
         )
     )
     group = gq.scalar_one_or_none()
@@ -401,14 +407,9 @@ async def create_wallet_bound_account(
     # specify. The Standard tier has the lowest min_deposit gate that
     # still has full feature access (Micro is more limited).
     if account_group_id is None:
-        std_q = await db.execute(
-            select(AccountGroup).where(
-                AccountGroup.name == "Standard",
-                AccountGroup.is_demo == False,
-                AccountGroup.is_active == True,
-            ).limit(1)
-        )
-        std = std_q.scalar_one_or_none()
+        from packages.common.src.account_groups import default_group
+        from packages.common.src.tenant_scope import client_owner_id
+        std = await default_group(db, await client_owner_id(db, user_id), is_demo=False, name="Standard")
         if std is None:
             raise HTTPException(
                 status_code=500,

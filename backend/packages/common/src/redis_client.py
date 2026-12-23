@@ -122,7 +122,19 @@ BARS_UPDATES_CHANNEL = "bars:updates"
 
 CONFIG_INSTRUMENTS_RELOAD_CHANNEL = "config:instruments:reload"
 
+# Bumped whenever spreads or client↔sub-broker assignments change; every
+# process's tenant_quotes cache drops itself when it sees a new value.
+TENANT_QUOTES_VERSION_KEY = "tenant_quotes:version"
+
+
+async def bump_tenant_quotes_version() -> None:
+    try:
+        await redis_client.incr(TENANT_QUOTES_VERSION_KEY)
+    except Exception:
+        pass  # caches still expire on their own TTL
+
 
 async def publish_instrument_config_reload() -> None:
     """Notify services that instrument charge/spread config changed (optional cache bust)."""
+    await bump_tenant_quotes_version()
     await redis_client.publish(CONFIG_INSTRUMENTS_RELOAD_CHANNEL, "1")

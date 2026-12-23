@@ -10,6 +10,8 @@ from packages.common.src.models import (
     IBProfile, IBApplication, IBCommission, IBCommissionPlan,
     Referral, User, TradingAccount,
 )
+from packages.common.src.ib_commission import get_commission_mode, ib_rate_per_lot, rate_chain_error
+from packages.common.src.tenant_scope import client_owner_id
 
 
 def _get_frontend_url() -> str:
@@ -186,7 +188,78 @@ async def ib_dashboard(user_id: UUID, db: AsyncSession) -> dict:
         "pending_payout": float(profile.pending_payout),
         "total_earned": float(profile.total_earned),
         "is_active": profile.is_active,
+        "commission_per_lot": float(await ib_rate_per_lot(db, profile)),
+        "commission_mode": await get_commission_mode(db, await client_owner_id(db, user_id)),
     }
+
+
+async def _my_ib(user_id: UUID, db: AsyncSession) -> IBProfile:
+    profile = (await db.execute(
+        select(IBProfile).where(IBProfile.user_id == user_id, IBProfile.is_active == True)  # noqa: E712
+    )).scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="IB profile not found")
+    return profile
+
+
+async def ib_sub_ibs(user_id: UUID, db: AsyncSession) -> dict:
+    """The IB's direct sub-IBs with their per-lot rates. In "difference" mode
+    the IB earns its own rate minus each sub-IB's rate on that sub-IB's
+    clients, so the IB sets those rates here."""
+    me = await _my_ib(user_id, db)
+    my_rate = await ib_rate_per_lot(db, me)
+    rows = (await db.execute(
+        select(IBProfile, User)
+        .join(User, User.id == IBProfile.user_id)
+        .where(IBProfile.parent_ib_id == me.id, IBProfile.is_active == True)  # noqa: E712
+        .order_by(IBProfile.created_at)
+    )).all()
+    items = []
+    for sub, u in rows:
+        clients = (await db.execute(
+            select(func.count()).select_from(Referral).where(Referral.ib_profile_id == sub.id)
+        )).scalar() or 0
+        rate = await ib_rate_per_lot(db, sub)
+        items.append({
+            "id": str(sub.id),
+            "name": f"{u.first_name or ''} {u.last_name or ''}".strip() or u.email,
+            "email": u.email,
+            "referral_code": sub.referral_code,
+            "clients": clients,
+            "rate_per_lot": float(rate),
+            "my_margin_per_lot": float(max(my_rate - rate, Decimal("0"))),
+            "total_earned": float(sub.total_earned or 0),
+        })
+    return {
+        "commission_mode": await get_commission_mode(db, await client_owner_id(db, user_id)),
+        "my_rate_per_lot": float(my_rate),
+        "items": items,
+    }
+
+
+async def set_sub_ib_rate(user_id: UUID, sub_ib_id: UUID, rate_per_lot: Decimal, db: AsyncSession) -> dict:
+    """An IB sets the per-lot rate of one of its direct sub-IBs ("difference"
+    mode only). The rate must fit between the sub-IB's own sub-IBs and the
+    IB's own rate."""
+    me = await _my_ib(user_id, db)
+    if await get_commission_mode(db, await client_owner_id(db, user_id)) != "difference":
+        raise HTTPException(status_code=400, detail="Sub-IB rates are set by the admin on this platform")
+    sub = (await db.execute(
+        select(IBProfile).where(IBProfile.id == sub_ib_id, IBProfile.is_active == True)  # noqa: E712
+    )).scalar_one_or_none()
+    if sub is None or sub.parent_ib_id != me.id:
+        raise HTTPException(status_code=404, detail="Sub-IB not found")
+    if rate_per_lot <= 0:
+        raise HTTPException(status_code=400, detail="Rate must be above 0")
+    err = await rate_chain_error(db, sub, rate_per_lot)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    old = float(await ib_rate_per_lot(db, sub))
+    # A custom rate overrides the sub-IB's plan.
+    sub.custom_commission_per_lot = rate_per_lot
+    sub.commission_plan_id = None
+    await db.commit()
+    return {"id": str(sub.id), "old_rate_per_lot": old, "rate_per_lot": float(rate_per_lot)}
 
 
 async def ib_referrals(user_id: UUID, page: int, per_page: int, db: AsyncSession) -> dict:

@@ -51,7 +51,7 @@ from .support import (
     SupportTicket, TicketMessage, Notification, Banner,
 )
 from .system import (
-    SystemSetting, BonusOffer, UserBonus,
+    SystemSetting, TenantSetting, BonusOffer, UserBonus,
 )
 from .vip import VipPass
 from .share import SharedTrade
@@ -82,7 +82,7 @@ __all__ = [
     # support
     "SupportTicket", "TicketMessage", "Notification", "Banner",
     # system
-    "SystemSetting", "BonusOffer", "UserBonus",
+    "SystemSetting", "TenantSetting", "BonusOffer", "UserBonus",
     # vip
     "VipPass",
     # share

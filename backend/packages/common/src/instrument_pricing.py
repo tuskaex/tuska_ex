@@ -13,6 +13,28 @@ from packages.common.src.models import (
 )
 
 
+# Sentinel: derive the owner (sub-broker or platform) from user_id.
+_AUTO = object()
+
+
+async def _owners_for(db: AsyncSession, user_id: Optional[UUID], owner_id) -> list:
+    """Owners whose instrument/segment/default rows apply, in priority order:
+    the client's sub-broker first (if any), then the platform (None).
+
+    owner_id=_AUTO looks the owner up from user_id; callers without a user
+    (the market-data stream, the public catalog) get the platform only."""
+    if owner_id is _AUTO:
+        owner_id = None
+        if user_id is not None:
+            from .tenant_scope import client_owner_id
+            owner_id = await client_owner_id(db, user_id)
+    return [owner_id, None] if owner_id is not None else [None]
+
+
+def _owner_clause(column, owner):
+    return column.is_(None) if owner is None else column == owner
+
+
 # Hardcoded daily swap rate (Trading_Mechanism.docx: 0.01%/day on borrowed capital).
 # Used as the last-resort fallback by ``resolve_swap_rate`` when no SwapConfig
 # row applies. Historically this lived in overnight_fee_engine as a module-level
@@ -64,6 +86,7 @@ async def resolve_spread_config(
     instrument: Instrument,
     user_id: Optional[UUID] = None,
     account_group_id: Optional[UUID] = None,
+    owner_id=_AUTO,
 ) -> Tuple[Decimal, str, Decimal]:
     """Returns (spread_value, spread_type, price_impact).
 
@@ -162,50 +185,58 @@ async def resolve_spread_config(
         if agrow:
             return _to_tuple(agrow)
 
-    ir = await db.execute(
-        select(SpreadConfig)
-        .where(
-            func.lower(SpreadConfig.scope) == "instrument",
-            SpreadConfig.is_enabled == True,
-            SpreadConfig.user_id.is_(None),
-            SpreadConfig.instrument_id == instrument.id,
-        )
-        .limit(1)
-    )
-    irow = ir.scalar_one_or_none()
-    if irow:
-        return _to_tuple(irow)
-
-    if instrument.segment_id:
-        sr = await db.execute(
+    # Instrument → segment → default, first in the client's sub-broker's rows,
+    # then the platform's (owner_admin_id NULL). The broadcast stream has no
+    # user, so it only ever sees the platform's rows.
+    for owner in await _owners_for(db, user_id, owner_id):
+        oc = _owner_clause(SpreadConfig.owner_admin_id, owner)
+        ir = await db.execute(
             select(SpreadConfig)
             .where(
-                func.lower(SpreadConfig.scope) == "segment",
+                func.lower(SpreadConfig.scope) == "instrument",
                 SpreadConfig.is_enabled == True,
                 SpreadConfig.user_id.is_(None),
-                SpreadConfig.segment_id == instrument.segment_id,
+                SpreadConfig.instrument_id == instrument.id,
+                oc,
             )
             .limit(1)
         )
-        srow = sr.scalar_one_or_none()
-        if srow:
-            return _to_tuple(srow)
+        irow = ir.scalar_one_or_none()
+        if irow:
+            return _to_tuple(irow)
 
-    dr = await db.execute(
-        select(SpreadConfig)
-        .where(
-            func.lower(SpreadConfig.scope) == "default",
-            SpreadConfig.is_enabled == True,
-            SpreadConfig.instrument_id.is_(None),
-            SpreadConfig.segment_id.is_(None),
-            SpreadConfig.user_id.is_(None),
+        if instrument.segment_id:
+            sr = await db.execute(
+                select(SpreadConfig)
+                .where(
+                    func.lower(SpreadConfig.scope) == "segment",
+                    SpreadConfig.is_enabled == True,
+                    SpreadConfig.user_id.is_(None),
+                    SpreadConfig.segment_id == instrument.segment_id,
+                    oc,
+                )
+                .limit(1)
+            )
+            srow = sr.scalar_one_or_none()
+            if srow:
+                return _to_tuple(srow)
+
+        dr = await db.execute(
+            select(SpreadConfig)
+            .where(
+                func.lower(SpreadConfig.scope) == "default",
+                SpreadConfig.is_enabled == True,
+                SpreadConfig.instrument_id.is_(None),
+                SpreadConfig.segment_id.is_(None),
+                SpreadConfig.user_id.is_(None),
+                oc,
+            )
+            .order_by(SpreadConfig.created_at.desc())
+            .limit(1)
         )
-        .order_by(SpreadConfig.created_at.desc())
-        .limit(1)
-    )
-    default_cfg = dr.scalar_one_or_none()
-    if default_cfg:
-        return _to_tuple(default_cfg)
+        default_cfg = dr.scalar_one_or_none()
+        if default_cfg:
+            return _to_tuple(default_cfg)
 
     # Layer A — Tier-default fallback: when no SpreadConfig row matched at any
     # scope, honour ``AccountGroup.spread_markup_default``. This is what makes
@@ -273,6 +304,7 @@ async def resolve_user_quote(
     broadcast_ask: Decimal,
     user_id: Optional[UUID] = None,
     account_group_id: Optional[UUID] = None,
+    owner_id=_AUTO,
 ) -> Tuple[Decimal, Decimal]:
     """Re-derive the USER's executable bid/ask from the broadcast MID.
 
@@ -291,7 +323,7 @@ async def resolve_user_quote(
     a = Decimal(str(broadcast_ask))
     mid = (b + a) / Decimal("2")
     spread_value, spread_type, price_impact = await resolve_spread_config(
-        db, instrument, user_id=user_id, account_group_id=account_group_id,
+        db, instrument, user_id=user_id, account_group_id=account_group_id, owner_id=owner_id,
     )
     pip = Decimal(str(getattr(instrument, "pip_size", None) or "0.0001"))
     digits = int(getattr(instrument, "digits", None) or 5)
@@ -334,6 +366,7 @@ async def resolve_commission(
     user_id: Optional[UUID] = None,
     account_group_id: Optional[UUID] = None,
     apply_xp_discount: bool = True,
+    owner_id=_AUTO,
 ) -> Decimal:
     """Total commission for opening/closing a position.
 
@@ -424,7 +457,12 @@ async def resolve_commission(
             if agrow:
                 base_commission = _commission_from_config(agrow, lots, notional)
 
-    if base_commission is None:
+    # Instrument → segment → default: the client's sub-broker's rows first,
+    # then the platform's.
+    owners = await _owners_for(db, user_id, owner_id) if base_commission is None else []
+    for owner in owners:
+        if base_commission is not None:
+            break
         for scope, seg_id, inst_id in [
             ("instrument", None, instrument.id),
             ("segment", instrument.segment_id, None),
@@ -434,6 +472,7 @@ async def resolve_commission(
                 ChargeConfig.scope == scope,
                 ChargeConfig.is_enabled == True,
                 ChargeConfig.user_id.is_(None),
+                _owner_clause(ChargeConfig.owner_admin_id, owner),
             )
             if scope == "instrument":
                 q = q.where(ChargeConfig.instrument_id == inst_id)
@@ -498,6 +537,7 @@ async def resolve_swap_rate(
     *,
     user_id: Optional[UUID] = None,
     account_group_id: Optional[UUID] = None,
+    owner_id=_AUTO,
 ) -> Tuple[Decimal, bool]:
     """Returns ``(daily_rate, is_swap_free)`` for one open position.
 
@@ -563,30 +603,18 @@ async def resolve_swap_rate(
             if row:
                 return _rate_from_swap_cfg(row)
 
-    # 5. Per-instrument
-    r = await db.execute(
-        select(SwapConfig)
-        .where(
-            func.lower(SwapConfig.scope) == "instrument",
-            SwapConfig.is_enabled == True,
-            SwapConfig.user_id.is_(None),
-            SwapConfig.instrument_id == instrument.id,
-        )
-        .limit(1)
-    )
-    row = r.scalar_one_or_none()
-    if row:
-        return _rate_from_swap_cfg(row)
-
-    # 6. Per-segment
-    if instrument.segment_id:
+    # 5-7. Instrument → segment → default: the client's sub-broker's rows
+    # first, then the platform's.
+    for owner in await _owners_for(db, user_id, owner_id):
+        oc = _owner_clause(SwapConfig.owner_admin_id, owner)
         r = await db.execute(
             select(SwapConfig)
             .where(
-                func.lower(SwapConfig.scope) == "segment",
+                func.lower(SwapConfig.scope) == "instrument",
                 SwapConfig.is_enabled == True,
                 SwapConfig.user_id.is_(None),
-                SwapConfig.segment_id == instrument.segment_id,
+                SwapConfig.instrument_id == instrument.id,
+                oc,
             )
             .limit(1)
         )
@@ -594,22 +622,38 @@ async def resolve_swap_rate(
         if row:
             return _rate_from_swap_cfg(row)
 
-    # 7. Default SwapConfig
-    r = await db.execute(
-        select(SwapConfig)
-        .where(
-            func.lower(SwapConfig.scope) == "default",
-            SwapConfig.is_enabled == True,
-            SwapConfig.user_id.is_(None),
-            SwapConfig.instrument_id.is_(None),
-            SwapConfig.segment_id.is_(None),
+        if instrument.segment_id:
+            r = await db.execute(
+                select(SwapConfig)
+                .where(
+                    func.lower(SwapConfig.scope) == "segment",
+                    SwapConfig.is_enabled == True,
+                    SwapConfig.user_id.is_(None),
+                    SwapConfig.segment_id == instrument.segment_id,
+                    oc,
+                )
+                .limit(1)
+            )
+            row = r.scalar_one_or_none()
+            if row:
+                return _rate_from_swap_cfg(row)
+
+        r = await db.execute(
+            select(SwapConfig)
+            .where(
+                func.lower(SwapConfig.scope) == "default",
+                SwapConfig.is_enabled == True,
+                SwapConfig.user_id.is_(None),
+                SwapConfig.instrument_id.is_(None),
+                SwapConfig.segment_id.is_(None),
+                oc,
+            )
+            .order_by(SwapConfig.created_at.desc())
+            .limit(1)
         )
-        .order_by(SwapConfig.created_at.desc())
-        .limit(1)
-    )
-    row = r.scalar_one_or_none()
-    if row:
-        return _rate_from_swap_cfg(row)
+        row = r.scalar_one_or_none()
+        if row:
+            return _rate_from_swap_cfg(row)
 
     # 8. InstrumentConfig swap fields (legacy per-instrument storage)
     ic = await _get_instrument_config_row(db, instrument.id)

@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { isTenantBlockedPath } from '@/config/marketingPaths';
 import { isTenantHost } from '@/lib/tenantHost';
-import { siteNotAvailable, tenantHostIsLive } from '@/lib/tenantLiveness';
+import { siteNotAvailable, tenantHostInfo, tenantHostIsLive } from '@/lib/tenantLiveness';
+import { SITE_PATHS } from '@/lib/siteBrand';
 
 /**
  * ── Terminal on its own domain (NEXT_PUBLIC_TERMINAL_ORIGIN) ──────
@@ -258,7 +259,27 @@ export async function middleware(req: NextRequest) {
   if (onTenantDomain && pathname === '/auth/portal' && isTopLevelNavigation(req)) {
     return noCacheRedirect(new URL('/auth/login', req.url).toString());
   }
+  /* The broker's own website lives under /site (src/app/site) and is reached
+   * only through its clean URLs on their domain. Nowhere else — TuskaEx's
+   * hosts, or a broker with the website off — serves it. */
+  if (pathname === '/site' || pathname.startsWith('/site/')) {
+    if (onTenantDomain && (await tenantHostInfo(host)).website && isTopLevelNavigation(req)) {
+      return noCacheRedirect(new URL(pathname.slice(5) || '/', req.url).toString());
+    }
+    return new NextResponse(null, { status: 404 });
+  }
   if (onTenantDomain && !isNeutral(pathname) && !isAuthPath(pathname)) {
+    // A broker with their website switched on serves THEIR site — a separate
+    // site, nothing from TuskaEx's. Any TuskaEx marketing URL goes to their home.
+    if ((await tenantHostInfo(host)).website) {
+      if (SITE_PATHS.includes(pathname)) {
+        return NextResponse.rewrite(new URL(`/site${pathname === '/' ? '' : pathname}${search}`, req.url));
+      }
+      if (isTenantBlockedPath(pathname)) {
+        if (!isTopLevelNavigation(req)) return NextResponse.next();
+        return noCacheRedirect(new URL('/', req.url).toString());
+      }
+    }
     const signedIn = Boolean(
       req.cookies.get(ACCESS_COOKIE)?.value || req.cookies.get(REFRESH_COOKIE)?.value,
     );

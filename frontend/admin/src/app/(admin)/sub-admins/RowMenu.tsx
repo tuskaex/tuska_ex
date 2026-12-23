@@ -232,9 +232,11 @@ export default function RowMenu({
           {confirmDelete ? (
             <div className="px-3 py-2 space-y-1.5">
               <p className="text-xxs text-text-tertiary leading-relaxed">
-                Permanently deletes this sub-broker — login, domain and branding.
-                Their {sub.user_count} client{sub.user_count === 1 ? '' : 's'} move to the
-                platform pool. This cannot be undone.
+                Permanently deletes this sub-broker and everything they set up: login,
+                staff, domain, website, branding, account types, spreads, bank accounts,
+                deposit wallets, bonuses, banners and their logs. Their{' '}
+                {sub.user_count} client{sub.user_count === 1 ? '' : 's'} move to the platform
+                pool with balances and history intact. This cannot be undone.
               </p>
               <div className="flex gap-1.5">
                 <button

@@ -44,12 +44,32 @@ def _is_placeholder(address: str) -> bool:
     return False
 
 
-async def _get_active_wallet(db: AsyncSession, network: str) -> AdminDepositWallet:
+async def _wallet_owner_for(db: AsyncSession, user_id: UUID | None) -> UUID | None:
+    """Whose addresses a client deposits to: their sub-broker's once the
+    sub-broker has set at least one; until then the platform's (as with
+    banks). Platform clients always get the platform's."""
+    from packages.common.src.tenant_scope import client_owner_id
+    owner = await client_owner_id(db, user_id)
+    if owner is None:
+        return None
+    has_own = (await db.execute(
+        select(AdminDepositWallet.id).where(
+            AdminDepositWallet.owner_admin_id == owner,
+            AdminDepositWallet.is_active == True,  # noqa: E712
+        ).limit(1)
+    )).scalar_one_or_none()
+    return owner if has_own else None
+
+
+async def _get_active_wallet(db: AsyncSession, network: str, user_id: UUID | None = None) -> AdminDepositWallet:
+    from packages.common.src.tenant_scope import owned_by
+    owner = await _wallet_owner_for(db, user_id)
     row = (await db.execute(
         select(AdminDepositWallet).where(
             AdminDepositWallet.network == network,
             AdminDepositWallet.asset == "USDT",
             AdminDepositWallet.is_active == True,  # noqa: E712
+            owned_by(AdminDepositWallet.owner_admin_id, owner),
         ).limit(1)
     )).scalar_one_or_none()
     if not row:
@@ -80,7 +100,7 @@ async def create_onchain_deposit(
             status_code=503,
             detail="Platform is under maintenance. Deposits are temporarily disabled.",
         )
-    if not await get_bool_setting("allow_deposits", True):
+    if not await get_bool_setting("allow_deposits", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Deposits are currently disabled")
 
     net = (network or "").lower().strip()
@@ -95,7 +115,7 @@ async def create_onchain_deposit(
             detail=f"Minimum deposit is ${MIN_USD_AMOUNT}",
         )
 
-    wallet = await _get_active_wallet(db, net)
+    wallet = await _get_active_wallet(db, net, user_id)
     expires = datetime.now(timezone.utc) + timedelta(minutes=INVOICE_TTL_MINUTES)
 
     # Honor the user's "where should this credit land" choice. Stored

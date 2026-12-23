@@ -26,6 +26,7 @@ from packages.common.src.kafka_client import produce_event, KafkaTopics
 from packages.common.src.config import get_settings
 from packages.common.src import corecen_trade_client
 from packages.common.src import lp_router
+from packages.common.src import tenant_quotes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-5s [%(name)s] %(message)s")
 logger = logging.getLogger("risk-engine")
@@ -99,7 +100,8 @@ class RiskEngine:
                             # dead-feed prices.
                             if is_tick_stale(tick):
                                 continue
-                            current_price = Decimal(str(tick["bid"])) if pos.side == OrderSide.BUY else Decimal(str(tick["ask"]))
+                            q_bid, q_ask = await tenant_quotes.client_quote(db, account.user_id, pos.instrument.symbol, tick["bid"], tick["ask"])
+                            current_price = q_bid if pos.side == OrderSide.BUY else q_ask
 
                             if pos.side == OrderSide.BUY:
                                 pnl = (current_price - pos.open_price) * pos.lots * pos.instrument.contract_size
@@ -124,8 +126,8 @@ class RiskEngine:
                         account.margin_level = margin_level
 
                         from packages.common.src.settings_store import get_float_setting
-                        stop_out = await get_float_setting("stop_out_level", settings.STOP_OUT_LEVEL)
-                        margin_call = await get_float_setting("margin_call_level", settings.MARGIN_CALL_LEVEL)
+                        stop_out = await get_float_setting("stop_out_level", settings.STOP_OUT_LEVEL, user_id=account.user_id)
+                        margin_call = await get_float_setting("margin_call_level", settings.MARGIN_CALL_LEVEL, user_id=account.user_id)
 
                         if margin_level <= Decimal(str(stop_out)):
                             await self._execute_stop_out(account, positions, db)
@@ -188,7 +190,8 @@ class RiskEngine:
             # loss at a dead-feed quote.
             if is_tick_stale(tick):
                 continue
-            close_price = Decimal(str(tick["bid"])) if pos.side == OrderSide.BUY else Decimal(str(tick["ask"]))
+            q_bid, q_ask = await tenant_quotes.client_quote(db, account.user_id, pos.instrument.symbol, tick["bid"], tick["ask"])
+            close_price = q_bid if pos.side == OrderSide.BUY else q_ask
 
             # A-book (true STP): close at PrimeXM first, at PrimeXM's price. If
             # PrimeXM won't close it, skip this position and try the next one.
@@ -288,7 +291,7 @@ class RiskEngine:
 
             margin_level = (account.equity / account.margin_used * 100) if account.margin_used > 0 else Decimal("9999")
             from packages.common.src.settings_store import get_float_setting as _gfs
-            _so = await _gfs("stop_out_level", settings.STOP_OUT_LEVEL)
+            _so = await _gfs("stop_out_level", settings.STOP_OUT_LEVEL, user_id=account.user_id)
             if margin_level > Decimal(str(_so)):
                 break
 

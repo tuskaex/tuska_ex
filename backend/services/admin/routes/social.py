@@ -6,11 +6,32 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.src.database import get_db
-from dependencies import require_platform_permission
-from packages.common.src.models import User
+from dependencies import require_permission, scope_user_ids, assert_row_in_scope
+from packages.common.src.models import MasterAccount, User
 from services import social_service
 
+# A sub-broker sees and manages only masters among their own clients; every
+# master_id route checks the master's owner first (404 otherwise).
 router = APIRouter(prefix="/social", tags=["Social Trading"])
+
+
+async def _master_in_scope(master_id: uuid.UUID, admin: User, db: AsyncSession) -> None:
+    from fastapi import HTTPException
+    master = await db.get(MasterAccount, master_id)
+    if master is None:
+        raise HTTPException(status_code=404, detail="Master not found")
+    await assert_row_in_scope(admin, master.user_id, db)
+
+
+def _scope(admin: User):
+    """The caller's own pool: a sub-broker's clients, or for platform staff the
+    platform's own clients (a sub-broker's clients are theirs alone)."""
+    return scope_user_ids(admin)
+
+
+def _platform_cut(admin: User, value):
+    """The platform's commission % is set by platform staff only."""
+    return None if admin.role in ("sub_admin", "tenant_staff") else value
 
 
 class ApproveRequest(BaseModel):
@@ -32,10 +53,10 @@ class RejectRequest(BaseModel):
 async def list_master_requests(
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
-    admin: User = Depends(require_platform_permission("social.view")),
+    admin: User = Depends(require_permission("social.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await social_service.list_master_requests(page=page, per_page=per_page, db=db)
+    return await social_service.list_master_requests(page=page, per_page=per_page, db=db, scope_ids=_scope(admin))
 
 
 @router.post("/master-requests/{master_id}/approve")
@@ -43,12 +64,13 @@ async def approve_master_request(
     master_id: uuid.UUID,
     body: ApproveRequest,
     request: Request,
-    admin: User = Depends(require_platform_permission("social.manage")),
+    admin: User = Depends(require_permission("social.manage", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
+    await _master_in_scope(master_id, admin, db)
     return await social_service.approve_master_request(
         master_id=master_id,
-        admin_commission_pct=body.admin_commission_pct,
+        admin_commission_pct=_platform_cut(admin, body.admin_commission_pct),
         max_investors=body.max_investors,
         master_type=body.master_type,
         admin_id=admin.id,
@@ -61,9 +83,10 @@ async def reject_master_request(
     master_id: uuid.UUID,
     body: RejectRequest,
     request: Request,
-    admin: User = Depends(require_platform_permission("social.manage")),
+    admin: User = Depends(require_permission("social.manage", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
+    await _master_in_scope(master_id, admin, db)
     return await social_service.reject_master_request(
         master_id=master_id, reason=body.reason,
         admin_id=admin.id,
@@ -75,10 +98,10 @@ async def reject_master_request(
 async def list_masters(
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
-    admin: User = Depends(require_platform_permission("social.view")),
+    admin: User = Depends(require_permission("social.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await social_service.list_masters(page=page, per_page=per_page, db=db)
+    return await social_service.list_masters(page=page, per_page=per_page, db=db, scope_ids=_scope(admin))
 
 
 @router.put("/masters/{master_id}")
@@ -86,12 +109,13 @@ async def update_master_settings(
     master_id: uuid.UUID,
     body: ApproveRequest,
     request: Request,
-    admin: User = Depends(require_platform_permission("social.manage")),
+    admin: User = Depends(require_permission("social.manage", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
+    await _master_in_scope(master_id, admin, db)
     return await social_service.update_master_settings(
         master_id=master_id,
-        admin_commission_pct=body.admin_commission_pct,
+        admin_commission_pct=_platform_cut(admin, body.admin_commission_pct),
         max_investors=body.max_investors,
         admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,
@@ -102,9 +126,10 @@ async def update_master_settings(
 async def delete_master(
     master_id: uuid.UUID,
     request: Request,
-    admin: User = Depends(require_platform_permission("social.manage")),
+    admin: User = Depends(require_permission("social.manage", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
+    await _master_in_scope(master_id, admin, db)
     return await social_service.delete_master(
         master_id=master_id, admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,
@@ -117,9 +142,10 @@ async def master_transactions(
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
     filter_type: str = Query("all"),
-    admin: User = Depends(require_platform_permission("social.view")),
+    admin: User = Depends(require_permission("social.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
+    await _master_in_scope(master_id, admin, db)
     return await social_service.master_transactions(
         master_id=master_id, db=db,
         page=page, per_page=per_page, filter_type=filter_type,
@@ -128,19 +154,23 @@ async def master_transactions(
 
 @router.get("/pamm-analytics")
 async def pamm_analytics(
-    admin: User = Depends(require_platform_permission("social.view")),
+    admin: User = Depends(require_permission("social.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await social_service.pamm_analytics(db=db)
+    return await social_service.pamm_analytics(
+        db=db, scope_ids=_scope(admin),
+        platform_view=admin.role not in ("sub_admin", "tenant_staff"),
+    )
 
 
 @router.post("/pamm/{master_id}/distribute-profit")
 async def distribute_pamm_profit(
     master_id: uuid.UUID,
     request: Request,
-    admin: User = Depends(require_platform_permission("social.manage")),
+    admin: User = Depends(require_permission("social.manage", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
+    await _master_in_scope(master_id, admin, db)
     return await social_service.distribute_pamm_profit(
         master_id=master_id, admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,

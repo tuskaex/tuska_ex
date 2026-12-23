@@ -69,7 +69,12 @@ async def list_demo_groups(db: AsyncSession, live: bool = False) -> dict:
     and minimum-deposit funding are decided when the account is opened."""
     rows = (await db.execute(
         select(AccountGroup)
-        .where(AccountGroup.is_active == True, AccountGroup.is_demo == (not live))
+        .where(
+            AccountGroup.is_active == True, AccountGroup.is_demo == (not live),
+            # Platform types only: a sub-broker's own account types are offered
+            # to that sub-broker's clients, never on this public form.
+            AccountGroup.owner_admin_id.is_(None),
+        )
         .order_by(AccountGroup.name)
     )).scalars().all()
     return {
@@ -96,7 +101,10 @@ async def open_demo_account(req: DemoAccountRequest, request: Request, db: Async
     if await get_bool_setting("maintenance_mode", False):
         raise HTTPException(status_code=503, detail="Platform is under maintenance. Please try again later.")
 
-    q = select(AccountGroup).where(AccountGroup.is_active == True, AccountGroup.is_demo == True)
+    q = select(AccountGroup).where(
+        AccountGroup.is_active == True, AccountGroup.is_demo == True,
+        AccountGroup.owner_admin_id.is_(None),
+    )
     if req.account_group_id:
         q = q.where(AccountGroup.id == req.account_group_id)
     group = (await db.execute(q.order_by(AccountGroup.name).limit(1))).scalars().first()

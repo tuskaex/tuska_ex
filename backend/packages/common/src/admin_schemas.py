@@ -502,6 +502,10 @@ class IBProfileOut(BaseModel):
     user_email: Optional[str] = None
     user_name: Optional[str] = None
     referral_count: int = 0
+    # The IB's own per-lot rate (custom > plan > default plan) and its parent.
+    effective_rate_per_lot: Optional[float] = None
+    parent_name: Optional[str] = None
+    parent_referral_code: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -547,11 +551,18 @@ class IBCommissionPlanIn(BaseModel):
 class MLMConfigOut(BaseModel):
     mlm_levels: int = 5
     mlm_distribution: list = []
+    # "percentage": split the referring IB's rate by mlm_distribution.
+    # "difference": each IB has its own rate; parents earn the gap.
+    commission_mode: str = "percentage"
+    # True: an IB also earns commission on its own trades (as its own level 1).
+    self_commission: bool = False
 
 
 class MLMConfigIn(BaseModel):
     mlm_levels: int
     mlm_distribution: list
+    commission_mode: Optional[str] = None
+    self_commission: Optional[bool] = None
 
 
 class MasterAccountOut(BaseModel):
@@ -816,6 +827,17 @@ class UpdateBrandingRequest(BaseModel):
     brand_color: Optional[str] = None
     # Admin panel accent; same format and clearing rule.
     admin_color: Optional[str] = None
+    # Their public website (tenants only). None = leave alone.
+    website_enabled: Optional[bool] = None
+    company_legal_name: Optional[str] = Field(default=None, max_length=200)
+    company_address: Optional[str] = Field(default=None, max_length=1000)
+    website_headline: Optional[str] = Field(default=None, max_length=120)
+    website_subheadline: Optional[str] = Field(default=None, max_length=300)
+    website_about: Optional[str] = Field(default=None, max_length=3000)
+    # '' = automatic; otherwise light | dark | bold | minimal | soft | corporate.
+    website_template: Optional[str] = Field(default=None, max_length=20)
+    # True = move the broker to the next unused variant number (new content mix).
+    website_reshuffle: Optional[bool] = None
 
 
 class ConnectDomainRequest(BaseModel):

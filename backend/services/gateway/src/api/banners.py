@@ -28,6 +28,7 @@ async def list_banners(
 ):
     return await banner_service.list_banners(
         page=page, position=position, role=current_user["role"], db=db,
+        user_id=current_user["user_id"],
     )
 
 
@@ -37,4 +38,4 @@ async def track_click(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    return await banner_service.track_click(banner_id=banner_id, db=db)
+    return await banner_service.track_click(banner_id=banner_id, db=db, user_id=current_user["user_id"])

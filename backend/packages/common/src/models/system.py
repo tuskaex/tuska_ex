@@ -20,6 +20,18 @@ class SystemSetting(Base):
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 
+class TenantSetting(Base):
+    """A sub-broker's own value for a tenant-overridable setting
+    (settings_store.TENANT_OVERRIDABLE). The platform's live in system_settings."""
+    __tablename__ = "tenant_settings"
+
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    key = Column(String(100), primary_key=True)
+    value = Column(JSONB, nullable=False)
+    updated_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+
+
 class BonusOffer(Base):
     __tablename__ = "bonus_offers"
 
@@ -35,6 +47,9 @@ class BonusOffer(Base):
     starts_at = Column(DateTime(timezone=True))
     expires_at = Column(DateTime(timezone=True))
     is_active = Column(Boolean, default=True)
+    # NULL = a platform offer; otherwise the sub-broker who runs it. An offer
+    # only ever applies to clients of the same owner (deposit_bonus.py).
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 
