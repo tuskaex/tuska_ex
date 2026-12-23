@@ -94,8 +94,18 @@ class AdminApi {
 
     if (res.status === 401) {
       this.clearToken();
-      if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+      const onLogin = typeof window !== 'undefined' && window.location.pathname.startsWith('/login');
+      if (typeof window !== 'undefined' && !onLogin) {
         window.location.href = '/login';
+      }
+      // On the login form a 401 is a wrong email or password; a bare
+      // "Unauthorized" read like a broken panel, not a typo.
+      if (onLogin) {
+        const err = await res.json().catch(() => null);
+        const detail = formatApiErrorDetail(err?.detail);
+        throw new Error(
+          detail === 'Invalid credentials' ? 'Wrong email or password.' : detail || 'Unauthorized',
+        );
       }
       throw new Error('Unauthorized');
     }
