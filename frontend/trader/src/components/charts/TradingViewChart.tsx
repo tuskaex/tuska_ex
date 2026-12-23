@@ -50,7 +50,7 @@ import { buildCustomIndicators, fetchCustomIndicators } from '@/lib/chart/custom
 import { api } from '@/lib/api/client';
 import { openPnl } from '@/lib/pnl';
 import toast from 'react-hot-toast';
-import { ChartTradeWidget } from '@/components/charts/ChartTradeWidget';
+import { DraggableChartTradeWidget } from '@/components/charts/ChartTradeWidget';
 
 // Tell the React Native app (when this runs inside its WebView) that an SL/TP
 // drag is in progress, so it can freeze the surrounding ScrollView — otherwise
@@ -1410,11 +1410,7 @@ function TradingViewChartInner({
           order on the active account. Sits BELOW the chart's symbol legend /
           OHLC row so it doesn't cover them. Hidden on the mobile /chart WebView
           (the app has its own native trade panel). */}
-      {showTradeWidget && (
-        <div className="absolute top-[92px] left-2 z-30 pointer-events-none">
-          <ChartTradeWidget />
-        </div>
-      )}
+      {showTradeWidget && <DraggableChartTradeWidget />}
 
       {/* Overlay layer for the per-position [SL] [TP] [✕] button groups, the
           persistent entry→SL / entry→TP shaded zones, and the drag previews —

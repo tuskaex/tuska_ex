@@ -1,9 +1,137 @@
 'use client';
 
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { useTradingStore } from '@/stores/tradingStore';
 import { sounds } from '@/lib/sounds';
+
+// Where the trader last dropped the widget (px from the chart's top-left).
+const POS_KEY = 'tx.chartTradeWidget.pos';
+const DEFAULT_POS = { x: 8, y: 92 };
+
+type Pos = { x: number; y: number };
+
+function loadPos(): Pos {
+  try {
+    const p = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return { x: p.x, y: p.y };
+  } catch { /* storage blocked or bad JSON */ }
+  return DEFAULT_POS;
+}
+
+function savePos(p: Pos | null) {
+  try {
+    if (p) localStorage.setItem(POS_KEY, JSON.stringify(p));
+    else localStorage.removeItem(POS_KEY);
+  } catch { /* ignore */ }
+}
+
+/**
+ * Wraps the quick-trade buttons so the trader can drag them anywhere on the
+ * chart by the grip on the left. The position is kept inside the chart area
+ * and remembered in this browser; double-clicking the grip resets it.
+ */
+export function DraggableChartTradeWidget() {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ dx: number; dy: number; id: number } | null>(null);
+  const [pos, setPos] = useState<Pos>(DEFAULT_POS);
+  const [dragging, setDragging] = useState(false);
+
+  // Keep the widget fully inside its chart container.
+  const clamp = useCallback((p: Pos): Pos => {
+    const box = boxRef.current;
+    const parent = box?.offsetParent as HTMLElement | null;
+    if (!box || !parent) return p;
+    const maxX = Math.max(0, parent.clientWidth - box.offsetWidth);
+    const maxY = Math.max(0, parent.clientHeight - box.offsetHeight);
+    return { x: Math.min(Math.max(0, p.x), maxX), y: Math.min(Math.max(0, p.y), maxY) };
+  }, []);
+
+  useEffect(() => {
+    setPos(clamp(loadPos()));
+    const box = boxRef.current;
+    const parent = box?.offsetParent as HTMLElement | null;
+    if (!parent || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setPos((p) => clamp(p)));
+    ro.observe(parent);
+    return () => ro.disconnect();
+  }, [clamp]);
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag.current = { dx: e.clientX - pos.x, dy: e.clientY - pos.y, id: e.pointerId };
+    setDragging(true);
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d || d.id !== e.pointerId) return;
+    setPos(clamp({ x: e.clientX - d.dx, y: e.clientY - d.dy }));
+  };
+
+  const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!drag.current || drag.current.id !== e.pointerId) return;
+    drag.current = null;
+    setDragging(false);
+    setPos((p) => {
+      savePos(p);
+      return p;
+    });
+  };
+
+  const reset = () => {
+    savePos(null);
+    setPos(clamp(DEFAULT_POS));
+  };
+
+  return (
+    <div
+      ref={boxRef}
+      className="absolute z-30 flex items-stretch gap-1"
+      style={{ left: pos.x, top: pos.y }}
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label="Move the trade buttons (double-click to reset)"
+        title="Drag to move · double-click to reset"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onDoubleClick={reset}
+        onKeyDown={(e) => {
+          const step = e.shiftKey ? 20 : 5;
+          const moves: Record<string, Pos> = {
+            ArrowLeft: { x: -step, y: 0 }, ArrowRight: { x: step, y: 0 },
+            ArrowUp: { x: 0, y: -step }, ArrowDown: { x: 0, y: step },
+          };
+          const m = moves[e.key];
+          if (!m) return;
+          e.preventDefault();
+          setPos((p) => {
+            const n = clamp({ x: p.x + m.x, y: p.y + m.y });
+            savePos(n);
+            return n;
+          });
+        }}
+        className={`flex w-4 items-center justify-center rounded-md bg-black/50 text-white/70 hover:bg-black/70 hover:text-white touch-none select-none ${dragging ? 'cursor-grabbing bg-black/70 text-white' : 'cursor-grab'}`}
+      >
+        <svg width="8" height="14" viewBox="0 0 8 14" fill="currentColor" aria-hidden="true">
+          <circle cx="2" cy="2" r="1.2" /><circle cx="6" cy="2" r="1.2" />
+          <circle cx="2" cy="7" r="1.2" /><circle cx="6" cy="7" r="1.2" />
+          <circle cx="2" cy="12" r="1.2" /><circle cx="6" cy="12" r="1.2" />
+        </svg>
+      </div>
+      <ChartTradeWidget />
+      {/* While dragging, cover the page so the chart's iframe can't swallow
+          the pointer moves (the move would otherwise stall over the chart). */}
+      {dragging && <div className="fixed inset-0 z-[60] cursor-grabbing" aria-hidden="true" />}
+    </div>
+  );
+}
 
 /**
  * On-chart quick-trade widget (like the reference platform's chart buy/sell):
