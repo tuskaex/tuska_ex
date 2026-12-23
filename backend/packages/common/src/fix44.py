@@ -7,11 +7,18 @@ What it does:
   * reconnects with backoff, forever, until stop()
   * hands every application message to the owner's on_message callback
 
-What it deliberately does NOT do: send ResendRequests. PrimeXM disables a
-taker after 30 of them (it then has to be re-enabled by hand on their side),
-and a price feed has no use for stale quotes anyway. Inbound gaps are logged
-and accepted. When the counterparty asks US to resend, we answer with a
+Inbound gaps: a pricing session (recover_gaps=False) logs and accepts them —
+stale quotes are useless. A trading session (recover_gaps=True) asks for the
+missing messages once with a ResendRequest (7=first missing, 16=0), as the
+PrimeXM Taker API spec allows in both directions, so an ExecutionReport sent
+while the link was down is not lost; the replays (43=Y) are handed to the
+owner, which de-duplicates them on ExecID. Requests are rate-limited.
+When the counterparty asks US to resend, we answer with a
 SequenceReset-GapFill: replaying an old order hours later is never wanted.
+
+PrimeXM resets every session's numbers in a weekly window, Fri 17:00:00 –
+17:05:30 America/New_York. With weekly_seq_reset=True a 141=N session that
+was last active before that window starts again at 1.
 
 Sequence numbers live on the session object. With reset_on_logon=True (a
 pricing session, 141=Y) both sides start at 1 on every logon. A trading
@@ -26,7 +33,7 @@ import logging
 import re
 import ssl
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("fix44")
@@ -41,6 +48,35 @@ Message = List[Field]
 def fix_timestamp(dt: Optional[datetime] = None) -> str:
     dt = dt or datetime.now(timezone.utc)
     return dt.strftime("%Y%m%d-%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+
+
+def _ny_utc_offset_hours(dt_utc: datetime) -> int:
+    """New York's UTC offset (US daylight time: 2nd Sunday of March 07:00 UTC
+    to 1st Sunday of November 06:00 UTC). No tz database needed."""
+    y = dt_utc.year
+    mar1 = datetime(y, 3, 1, tzinfo=timezone.utc)
+    dst_start = mar1 + timedelta(days=(6 - mar1.weekday()) % 7 + 7, hours=7)
+    nov1 = datetime(y, 11, 1, tzinfo=timezone.utc)
+    dst_end = nov1 + timedelta(days=(6 - nov1.weekday()) % 7, hours=6)
+    return -4 if dst_start <= dt_utc < dst_end else -5
+
+
+def new_york_time(dt_utc: Optional[datetime] = None) -> datetime:
+    """Wall-clock New York time (naive) for a UTC moment."""
+    dt_utc = dt_utc or datetime.now(timezone.utc)
+    return (dt_utc + timedelta(hours=_ny_utc_offset_hours(dt_utc))).replace(tzinfo=None)
+
+
+def last_weekly_reset(now: Optional[datetime] = None) -> datetime:
+    """The latest Friday 17:05:00 New York (UTC) at or before `now`: inside
+    PrimeXM's weekly sequence-reset window."""
+    now = now or datetime.now(timezone.utc)
+    ny = new_york_time(now)
+    cand = (ny - timedelta(days=(ny.weekday() - 4) % 7)).replace(hour=17, minute=5, second=0, microsecond=0)
+    if cand > ny:
+        cand -= timedelta(days=7)
+    guess = cand.replace(tzinfo=timezone.utc) + timedelta(hours=5)
+    return cand.replace(tzinfo=timezone.utc) - timedelta(hours=_ny_utc_offset_hours(guess))
 
 
 def encode(
@@ -162,8 +198,9 @@ _EXPECTED_SEQ = re.compile(r"expect(?:ing|ed)?\D{0,20}(\d+)", re.IGNORECASE)
 
 
 def _expected_seq(text: str) -> Optional[int]:
-    """The sequence number a 'MsgSeqNum too low, expecting N' logout asks for."""
-    if not text or "low" not in text.lower():
+    """The sequence number a 'MsgSeqNum too low/high, expecting N' logout asks for."""
+    t = (text or "").lower()
+    if not ("low" in t or "high" in t):
         return None
     m = _EXPECTED_SEQ.search(text)
     return int(m.group(1)) if m else None
@@ -196,6 +233,8 @@ class FixSession:
         on_message: Optional[OnMessage] = None,
         on_logon: Optional[OnLogon] = None,
         log_messages: bool = False,
+        recover_gaps: bool = False,
+        weekly_seq_reset: bool = False,
     ) -> None:
         self.name = name
         self.host = host
@@ -213,11 +252,19 @@ class FixSession:
         # session that's a handful a minute and it's what the LP asks for when
         # something goes wrong; a price stream would flood the log.
         self.log_messages = log_messages
+        self.recover_gaps = recover_gaps
+        self.weekly_seq_reset = weekly_seq_reset
 
         self.out_seq = 1  # next MsgSeqNum we send
         self.in_seq = 1   # next MsgSeqNum we expect
         self.logged_on = False
         self.last_logout_text: Optional[str] = None
+        # Wall-clock time of the last message in or out (the owner persists
+        # it with the sequence numbers, for the weekly reset).
+        self.last_activity = 0.0
+        self._missing: set = set()        # inbound numbers asked for, not yet received
+        self._resend_sent_at = 0.0
+        self._resends_this_conn = 0
 
         self._running = False
         self._writer: Optional[asyncio.StreamWriter] = None
@@ -259,18 +306,26 @@ class FixSession:
                 await self.send("5", [])
         await self._close()
 
-    async def send(self, msg_type: str, fields: Iterable[Field] = ()) -> None:
+    async def send(self, msg_type: str, fields: Iterable[Field] = (),
+                   on_seq: Optional[Callable[[int], None]] = None) -> int:
+        """Send one message; returns its MsgSeqNum. `on_seq` is called with
+        that number before the bytes leave, so a reply can't beat it."""
         async with self._send_lock:
             w = self._writer
             if w is None:
                 raise ConnectionError(f"{self.name}: not connected")
             fields = list(fields)
-            w.write(encode(msg_type, self.sender_comp_id, self.target_comp_id, self.out_seq, fields))
+            seq = self.out_seq
+            if on_seq:
+                on_seq(seq)
+            w.write(encode(msg_type, self.sender_comp_id, self.target_comp_id, seq, fields))
             if self.log_messages:
-                self._log.info("OUT 35=%s|34=%d|%s", msg_type, self.out_seq, pretty(fields))
+                self._log.info("OUT 35=%s|34=%d|%s", msg_type, seq, pretty(fields))
             self.out_seq += 1
             self._last_sent = time.monotonic()
+            self.last_activity = time.time()
             await w.drain()
+            return seq
 
     async def disconnect(self) -> None:
         """Drop the link; run_forever reconnects (and the owner resubscribes)."""
@@ -303,6 +358,16 @@ class FixSession:
         if self.reset_on_logon:
             self.out_seq = 1
             self.in_seq = 1
+        elif self.weekly_seq_reset and self.last_activity:
+            boundary = last_weekly_reset().timestamp()
+            if self.last_activity < boundary <= time.time():
+                self._log.info(
+                    "PrimeXM weekly sequence reset since last activity — MsgSeqNums restart at 1 (were out=%d in=%d)",
+                    self.out_seq, self.in_seq)
+                self.out_seq = self.in_seq = 1
+                self._missing.clear()
+        self._resends_this_conn = 0
+        self._resend_sent_at = 0.0
         self._last_recv = time.monotonic()
         self._test_req_pending = None
 
@@ -351,27 +416,45 @@ class FixSession:
         except ValueError:
             seq = 0
         poss_dup = get(msg, "43") == "Y"
+        self.last_activity = time.time()
         if self.log_messages:
             self._log.info("IN  %s", pretty(msg))
 
         if msg_type == "4":  # SequenceReset — sets the next inbound number itself
-            new_seq = int(get(msg, "36") or 0)
-            if new_seq > self.in_seq:
+            try:
+                new_seq = int(get(msg, "36") or 0)
+            except ValueError:
+                new_seq = 0
+            if get(msg, "123") == "Y":  # GapFill: numbers [34, 36) carry nothing
+                if seq > self.in_seq:
+                    await self._gap(self.in_seq, seq)
+                if seq and new_seq > seq:
+                    self._missing.difference_update(range(seq, new_seq))
+                if new_seq > self.in_seq:
+                    self.in_seq = new_seq
+            elif new_seq:  # Reset mode: start over at 36
                 self.in_seq = new_seq
+                self._missing.clear()
+            self._check_recovered()
             return
 
+        replay = False
         if seq:
             if seq > self.in_seq:
                 if not (msg_type == "A" and self.reset_on_logon):
-                    self._log.warning(
-                        "inbound gap: expected %d, got %d — accepted (no ResendRequest)",
-                        self.in_seq, seq,
-                    )
+                    await self._gap(self.in_seq, seq)
                 self.in_seq = seq + 1
             elif seq < self.in_seq:
-                if poss_dup:
+                if seq in self._missing:
+                    # A message we asked to be resent: process it once.
+                    self._missing.discard(seq)
+                    self._check_recovered()
+                    if msg_type in ("0", "1", "2", "5", "A"):
+                        return
+                    replay = True
+                elif poss_dup:
                     return  # a replay we already have
-                if msg_type == "A":
+                elif msg_type == "A":
                     # The counterparty restarted its numbering (PrimeXM's weekly
                     # reset, Fri 17:05 New York): follow it.
                     self._log.info("counterparty restarted its MsgSeqNum at %d (was expecting %d)", seq, self.in_seq)
@@ -381,10 +464,17 @@ class FixSession:
             else:
                 self.in_seq = seq + 1
 
+        if replay:
+            if self.on_message:
+                await self.on_message(msg_type, msg)
+            return
+
         if msg_type == "A":
             self.logged_on = True
             self._logon_event.set()
             self._log.info("logged on (heartbeat %ss)", get(msg, "108") or self.heartbeat_sec)
+            if self._missing and self.recover_gaps:
+                await self._request_resend(min(self._missing))
             if self.on_logon:
                 await self.on_logon()
         elif msg_type == "0":
@@ -396,13 +486,16 @@ class FixSession:
             await self._answer_resend(msg)
         elif msg_type == "3":
             self._log.warning("session Reject: %s", pretty(msg))
+            if self.on_message:  # the owner maps 45=RefSeqNum to its order
+                await self.on_message(msg_type, msg)
         elif msg_type == "5":
             self.last_logout_text = get(msg, "58") or ""
             self._log.warning("Logout from counterparty: %s", self.last_logout_text or "(no reason)")
             expected = _expected_seq(self.last_logout_text)
-            if expected and expected > self.out_seq and not self.reset_on_logon:
-                # "MsgSeqNum too low, expecting N": our stored number fell
-                # behind (crash between saves). Resume from theirs.
+            if expected and expected != self.out_seq and not self.reset_on_logon:
+                # "MsgSeqNum too low/high, expecting N": our stored number is
+                # off (crash between saves, or PrimeXM's weekly reset).
+                # Resume from theirs.
                 self._log.warning("resuming outbound MsgSeqNum at %d as the counterparty expects", expected)
                 self.out_seq = expected
             if self.logged_on:
@@ -417,6 +510,9 @@ class FixSession:
             begin = int(get(msg, "7") or 1)
         except ValueError:
             begin = 1
+        if begin >= self.out_seq:
+            self._log.info("ResendRequest from %d, but our next number is %d — nothing to resend", begin, self.out_seq)
+            return
         self._log.info("ResendRequest from %d — answering with GapFill to %d", begin, self.out_seq)
         async with self._send_lock:
             w = self._writer
@@ -430,6 +526,35 @@ class FixSession:
             ))
             self._last_sent = time.monotonic()
             await w.drain()
+
+    MAX_TRACKED_GAP = 5000          # a bigger jump is not a gap we can fill
+    MAX_RESENDS_PER_CONN = 5
+    RESEND_RETRY_SEC = 30.0
+
+    async def _gap(self, first: int, upto: int) -> None:
+        """Inbound numbers [first, upto) never arrived."""
+        if not self.recover_gaps or upto - first > self.MAX_TRACKED_GAP:
+            self._log.warning("inbound gap: expected %d, got %d — accepted", first, upto)
+            return
+        self._missing.update(range(first, upto))
+        self._log.warning("inbound gap: expected %d, got %d — asking PrimeXM to resend", first, upto)
+        await self._request_resend(min(self._missing))
+
+    async def _request_resend(self, first: int) -> None:
+        now = time.monotonic()
+        if self._resend_sent_at and now - self._resend_sent_at < self.RESEND_RETRY_SEC:
+            return  # one outstanding request (16=0 = "to the end") covers it
+        if self._resends_this_conn >= self.MAX_RESENDS_PER_CONN:
+            self._log.error("inbound messages %d.. still missing; not asking again on this connection", first)
+            return
+        self._resends_this_conn += 1
+        self._resend_sent_at = now
+        await self.send("2", [("7", str(first)), ("16", "0")])
+
+    def _check_recovered(self) -> None:
+        if not self._missing and self._resend_sent_at:
+            self._log.info("inbound gap recovered")
+            self._resend_sent_at = 0.0
 
     async def _heartbeat_loop(self) -> None:
         hb = self.heartbeat_sec
