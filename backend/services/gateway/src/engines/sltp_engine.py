@@ -149,18 +149,24 @@ class SLTPEngine:
 
                 triggered = None
 
+                # Triggered on the closing quote alone, as in MT5. These used
+                # to also require a buy's SL below its open price (sell: above)
+                # and a buy's TP above it, so a stop moved to break-even or
+                # into profit, which modify deliberately accepts
+                # (check_sltp_levels validates against the current price),
+                # could never fire and the position ran on past its stop.
                 if pos.stop_loss:
                     sl = Decimal(str(pos.stop_loss))
-                    if side == "buy" and sl < pos.open_price and bid <= sl:
+                    if side == "buy" and bid <= sl:
                         triggered = "sl"
-                    elif side == "sell" and sl > pos.open_price and ask >= sl:
+                    elif side == "sell" and ask >= sl:
                         triggered = "sl"
 
                 if not triggered and pos.take_profit:
                     tp = Decimal(str(pos.take_profit))
-                    if side == "buy" and tp > pos.open_price and bid >= tp:
+                    if side == "buy" and bid >= tp:
                         triggered = "tp"
-                    elif side == "sell" and tp < pos.open_price and ask <= tp:
+                    elif side == "sell" and ask <= tp:
                         triggered = "tp"
 
                 if triggered:
