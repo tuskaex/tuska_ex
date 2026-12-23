@@ -186,7 +186,7 @@ function BookTab() {
     (async () => {
       try {
         const me = await adminApi.get<{ role: string }>('/auth/me');
-        if (me.role === 'sub_admin') return;
+        if (me.role === 'sub_admin' || me.role === 'tenant_staff') return;
         setIsPlatform(true);
         checkLpStatus();
         loadLpSettings();

@@ -35,6 +35,7 @@ from packages.common.src.models import (
     UserBonus, Withdrawal,
 )
 from packages.common.src.notify import create_notification
+from packages.common.src.deposit_bonus import apply_deposit_bonuses
 from packages.common.src.config import get_settings
 from packages.common.src.path_safety import PathTraversalError, safe_join_under_base
 from . import oxapay_service, razorpay_service
@@ -328,14 +329,35 @@ async def _get_live_account_ids(user_id, db: AsyncSession) -> list[UUID]:
     return [row[0] for row in result.all()]
 
 
-async def _get_bank_for_tier(amount: Decimal, db: AsyncSession) -> BankAccount | None:
+async def _bank_owner_for(db: AsyncSession, user_id: UUID | None) -> UUID | None:
+    """Whose banks a client deposits to: their sub-broker's, once the
+    sub-broker has at least one active bank; until then the platform's, as
+    before per-tenant banks existed (so a new sub-broker's clients can still
+    deposit). Platform clients always get the platform's."""
+    from packages.common.src.tenant_scope import client_owner_id
+    owner = await client_owner_id(db, user_id)
+    if owner is None:
+        return None
+    has_own = (await db.execute(
+        select(BankAccount.id).where(
+            BankAccount.owner_admin_id == owner, BankAccount.is_active == True,  # noqa: E712
+        ).limit(1)
+    )).scalar_one_or_none()
+    return owner if has_own else None
+
+
+async def _get_bank_for_tier(amount: Decimal, db: AsyncSession, user_id: UUID | None = None) -> BankAccount | None:
     """Pick the active bank account whose tier brackets this amount,
     rotating through the pool by `last_used_at` so no single account
     receives every deposit. Used by the manual bank/UPI deposit flow
-    (re-enabled per client direction)."""
+    (re-enabled per client direction). Only the depositing client's
+    owner's banks are considered (see _bank_owner_for)."""
+    from packages.common.src.tenant_scope import owned_by
+    owner = await _bank_owner_for(db, user_id)
     result = await db.execute(
         select(BankAccount).where(
             BankAccount.is_active == True,
+            owned_by(BankAccount.owner_admin_id, owner),
             BankAccount.min_amount <= amount,
             BankAccount.max_amount >= amount,
         ).order_by(BankAccount.last_used_at.asc().nullsfirst(), BankAccount.rotation_order)
@@ -352,7 +374,7 @@ async def create_deposit(req, user_id: UUID, db: AsyncSession) -> dict:
     from packages.common.src.settings_store import get_bool_setting
     if await get_bool_setting("maintenance_mode", False):
         raise HTTPException(status_code=503, detail="Platform is under maintenance. Deposits are temporarily disabled.")
-    if not await get_bool_setting("allow_deposits", True):
+    if not await get_bool_setting("allow_deposits", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Deposits are currently disabled")
 
     if req.account_id is not None:
@@ -366,7 +388,7 @@ async def create_deposit(req, user_id: UUID, db: AsyncSession) -> dict:
         if not account:
             raise HTTPException(status_code=404, detail="Account not found")
 
-    bank = await _get_bank_for_tier(req.amount, db)
+    bank = await _get_bank_for_tier(req.amount, db, user_id)
     db_method = METHOD_MAP.get(req.method, "bank_transfer")
 
     # For automated crypto methods, use 'initiated' status until payment is
@@ -457,7 +479,7 @@ async def create_manual_deposit(
     db: AsyncSession,
 ) -> dict:
     from packages.common.src.settings_store import get_bool_setting
-    if not await get_bool_setting("allow_deposits", True):
+    if not await get_bool_setting("allow_deposits", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Deposits are currently disabled")
 
     if amount <= 0:
@@ -502,7 +524,7 @@ async def create_manual_deposit(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    bank = await _get_bank_for_tier(amount, db)
+    bank = await _get_bank_for_tier(amount, db, user_id)
     try:
         user_dir = safe_join_under_base(_wallet_upload_root(), "deposits", str(user_id))
     except PathTraversalError:
@@ -657,41 +679,7 @@ async def handle_oxapay_webhook(
             ))
 
         # Apply bonus offers (mirrors admin approve_deposit logic)
-        bonus_msg = ""
-        applied_bonuses: list[tuple[str, Decimal]] = []
-        now = datetime.utcnow()
-        offers_q = await db.execute(
-            select(BonusOffer).where(
-                BonusOffer.is_active == True,
-                BonusOffer.bonus_type.in_(["deposit", "welcome"]),
-                BonusOffer.min_deposit <= deposit.amount,
-            )
-        )
-        for offer in offers_q.scalars().all():
-            if offer.starts_at and offer.starts_at > now:
-                continue
-            if offer.expires_at and offer.expires_at < now:
-                continue
-            if offer.percentage and offer.percentage > 0:
-                bonus_amount = deposit.amount * offer.percentage / Decimal("100")
-            elif offer.fixed_amount and offer.fixed_amount > 0:
-                bonus_amount = offer.fixed_amount
-            else:
-                continue
-            if offer.max_bonus and bonus_amount > offer.max_bonus:
-                bonus_amount = offer.max_bonus
-
-            user_row.main_wallet_balance = (user_row.main_wallet_balance or Decimal("0")) + bonus_amount
-            db.add(Transaction(
-                user_id=deposit.user_id,
-                account_id=None,
-                type="bonus",
-                amount=bonus_amount,
-                balance_after=user_row.main_wallet_balance,
-                description=f"Bonus: {offer.name} ({offer.percentage or 0}%)",
-            ))
-            bonus_msg = f" + ${float(bonus_amount):.2f} bonus ({offer.name})"
-            applied_bonuses.append((offer.name, bonus_amount))
+        bonus_msg, applied_bonuses = await apply_deposit_bonuses(db, user_row=user_row, deposit=deposit)
 
         await create_notification(
             db, deposit.user_id,
@@ -782,7 +770,7 @@ async def create_local_banking_request(
 
     if await get_bool_setting("maintenance_mode", False):
         raise HTTPException(status_code=503, detail="Platform is under maintenance.")
-    if not await get_bool_setting("allow_deposits", True):
+    if not await get_bool_setting("allow_deposits", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Deposits are currently disabled")
 
     # Negative amounts are still invalid, but zero is the new normal — the
@@ -1095,7 +1083,7 @@ async def create_razorpay_deposit(
     from packages.common.src.settings_store import get_bool_setting
     if await get_bool_setting("maintenance_mode", False):
         raise HTTPException(status_code=503, detail="Platform is under maintenance.")
-    if not await get_bool_setting("allow_deposits", True):
+    if not await get_bool_setting("allow_deposits", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Deposits are currently disabled")
 
     if not razorpay_service.razorpay_configured():
@@ -1236,41 +1224,7 @@ async def _credit_razorpay_deposit_locked(
 
     # Apply active bonus offers — mirrors the OxaPay/NOWPayments path so promo
     # behaviour is identical regardless of provider.
-    bonus_msg = ""
-    applied_bonuses: list[tuple[str, Decimal]] = []
-    now = datetime.utcnow()
-    offers_q = await db.execute(
-        select(BonusOffer).where(
-            BonusOffer.is_active == True,
-            BonusOffer.bonus_type.in_(["deposit", "welcome"]),
-            BonusOffer.min_deposit <= deposit.amount,
-        )
-    )
-    for offer in offers_q.scalars().all():
-        if offer.starts_at and offer.starts_at > now:
-            continue
-        if offer.expires_at and offer.expires_at < now:
-            continue
-        if offer.percentage and offer.percentage > 0:
-            bonus_amount = deposit.amount * offer.percentage / Decimal("100")
-        elif offer.fixed_amount and offer.fixed_amount > 0:
-            bonus_amount = offer.fixed_amount
-        else:
-            continue
-        if offer.max_bonus and bonus_amount > offer.max_bonus:
-            bonus_amount = offer.max_bonus
-
-        user_row.main_wallet_balance = (user_row.main_wallet_balance or Decimal("0")) + bonus_amount
-        db.add(Transaction(
-            user_id=deposit.user_id,
-            account_id=None,
-            type="bonus",
-            amount=bonus_amount,
-            balance_after=user_row.main_wallet_balance,
-            description=f"Bonus: {offer.name} ({offer.percentage or 0}%)",
-        ))
-        bonus_msg = f" + ${float(bonus_amount):.2f} bonus ({offer.name})"
-        applied_bonuses.append((offer.name, bonus_amount))
+    bonus_msg, applied_bonuses = await apply_deposit_bonuses(db, user_row=user_row, deposit=deposit)
 
     await create_notification(
         db, deposit.user_id,
@@ -1500,7 +1454,7 @@ async def create_withdrawal(req, user_id: UUID, db: AsyncSession) -> dict:
     from packages.common.src.settings_store import get_bool_setting
     if await get_bool_setting("maintenance_mode", False):
         raise HTTPException(status_code=503, detail="Platform is under maintenance. Withdrawals are temporarily disabled.")
-    if not await get_bool_setting("allow_withdrawals", True):
+    if not await get_bool_setting("allow_withdrawals", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Withdrawals are currently disabled")
 
     await require_kyc_for_withdrawal(user_id, db)
@@ -1608,7 +1562,7 @@ async def create_manual_withdrawal(
     db: AsyncSession,
 ) -> dict:
     from packages.common.src.settings_store import get_bool_setting
-    if not await get_bool_setting("allow_withdrawals", True):
+    if not await get_bool_setting("allow_withdrawals", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Withdrawals are currently disabled")
 
     await require_kyc_for_withdrawal(user_id, db)
@@ -2156,15 +2110,17 @@ async def wallet_summary(user_id: UUID, account_id: UUID | None, db: AsyncSessio
     }
 
 
-async def get_deposit_bank_details(amount: Decimal | None, db: AsyncSession) -> dict:
+async def get_deposit_bank_details(amount: Decimal | None, db: AsyncSession, user_id: UUID | None = None) -> dict:
+    from packages.common.src.tenant_scope import owned_by
     bank = None
     if amount is not None and amount > 0:
-        bank = await _get_bank_for_tier(amount, db)
+        bank = await _get_bank_for_tier(amount, db, user_id)
         await db.commit()
     if bank is None:
+        owner = await _bank_owner_for(db, user_id)
         result = await db.execute(
             select(BankAccount)
-            .where(BankAccount.is_active == True)
+            .where(BankAccount.is_active == True, owned_by(BankAccount.owner_admin_id, owner))
             .order_by(BankAccount.rotation_order)
             .limit(1)
         )
@@ -2195,8 +2151,8 @@ async def get_deposit_bank_details(amount: Decimal | None, db: AsyncSession) -> 
     return resp
 
 
-async def get_bank_info(amount: Decimal, db: AsyncSession) -> dict:
-    bank = await _get_bank_for_tier(amount, db)
+async def get_bank_info(amount: Decimal, db: AsyncSession, user_id: UUID | None = None) -> dict:
+    bank = await _get_bank_for_tier(amount, db, user_id)
     if not bank:
         raise HTTPException(status_code=404, detail="No bank account available for this amount")
     await db.commit()

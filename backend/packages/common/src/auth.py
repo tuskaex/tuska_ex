@@ -228,3 +228,19 @@ async def require_super_admin(current_user: dict = Depends(get_current_user)) ->
     if current_user["role"] != "super_admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Super admin access required")
     return current_user
+
+
+async def get_optional_user_id(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[UUID]:
+    """The caller's user id when a valid token is present, else None. For
+    public endpoints that personalise only when the caller is known (e.g.
+    a sub-broker's own spread on price snapshots). Never raises."""
+    token = _extract_bearer_token(request, credentials)
+    if not token:
+        return None
+    try:
+        return UUID(decode_token(token)["sub"])
+    except Exception:
+        return None

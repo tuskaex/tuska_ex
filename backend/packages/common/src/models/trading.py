@@ -36,6 +36,9 @@ class AccountGroup(Base):
     swap_free = Column(Boolean, default=False)
     is_demo = Column(Boolean, default=False)
     is_active = Column(Boolean, default=True)
+    # NULL = a platform account type; otherwise the sub-broker who owns it
+    # (their clients use it; see packages/common/src/account_groups.py).
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 

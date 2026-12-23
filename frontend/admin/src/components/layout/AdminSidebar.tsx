@@ -32,6 +32,9 @@ interface NavItem {
    * sections, 12 of which answered "not available to white-label sub-admins".
    * Mirrors the backend by hand; if a route gains tenant_safe, add it here too. */
   tenantSafe?: boolean;
+  /** Permission a sub-admin needs when it differs from the platform's `perm`
+   *  (e.g. Settings: super admin on the platform, settings.view for a tenant). */
+  tenantPerm?: string;
   children?: { label: string; href: string; perm?: string }[];
 }
 
@@ -54,9 +57,13 @@ const NAV_ITEMS: NavItem[] = [
   { tenantSafe: true, label: 'Book Management', href: '/book', icon: BookOpen, perm: 'trades.view' },
   { tenantSafe: true, label: 'Deposits', href: '/deposits', icon: Wallet, perm: 'deposits.view' },
   { tenantSafe: true, label: 'Transactions', href: '/transactions', icon: Receipt, perm: 'deposits.view' },
-  { label: 'Banks', href: '/banks', icon: Landmark, perm: 'banks.view' },
-  { label: 'Account types', href: '/account-types', icon: Layers, perm: 'config.view' },
+  // Pool-scoped: a sub-broker sees and edits only their own banks (owner_admin_id).
+  { tenantSafe: true, label: 'Banks', href: '/banks', icon: Landmark, perm: 'banks.view' },
+  // Per sub-broker (owner_admin_id): their clients are offered their own types once they define any.
+  { tenantSafe: true, label: 'Account types', href: '/account-types', icon: Layers, perm: 'config.view' },
   {
+    // Per sub-broker: their own charges, spreads (on their clients' live price) and swaps.
+    tenantSafe: true,
     label: 'Config', icon: Sliders, perm: 'config.view',
     children: [
       { label: 'Overview', href: '/config' },
@@ -65,8 +72,10 @@ const NAV_ITEMS: NavItem[] = [
       { label: 'Swaps', href: '/config/swaps' },
     ],
   },
-  { label: 'Social', href: '/social', icon: Share2, perm: 'social.view' },
+  // Social, Business: pool-scoped (their own clients' masters, IBs, referrals); own plans + MLM.
+  { tenantSafe: true, label: 'Social', href: '/social', icon: Share2, perm: 'social.view' },
   {
+    tenantSafe: true,
     label: 'Business', icon: Network, perm: 'ib.view',
     children: [
       { label: 'Overview', href: '/business' },
@@ -80,12 +89,16 @@ const NAV_ITEMS: NavItem[] = [
   // it showed Analytics to every tenant given a Dashboard. Pool-scoped server-side.
   { tenantSafe: true, label: 'Analytics', href: '/analytics', icon: BarChart3, perm: 'exposure.view' },
   { tenantSafe: true, label: 'Audit logs', href: '/audit-logs', icon: ScrollText, perm: 'audit_logs.view' },
-  { label: 'Admin audit logs', href: '/admin-audit-logs', icon: ScrollText, perm: 'audit_logs.view' },
-  { label: 'Bonus', href: '/bonus', icon: Gift, perm: 'bonus.view' },
-  { label: 'Banners', href: '/banners', icon: Image, perm: 'banners.view' },
+  // Own permission; a sub-broker sees only actions in their own panel (audit_logs.tenant_id).
+  { tenantSafe: true, label: 'Admin audit logs', href: '/admin-audit-logs', icon: ScrollText, perm: 'admin_audit_logs.view' },
+  // Bonus, Banners: per sub-broker (owner_admin_id), clients see only their owner's.
+  { tenantSafe: true, label: 'Bonus', href: '/bonus', icon: Gift, perm: 'bonus.view' },
+  { tenantSafe: true, label: 'Banners', href: '/banners', icon: Image, perm: 'banners.view' },
+  // Platform-only: custom indicators are shared by every tenant.
   { label: 'Indicators', href: '/indicators', icon: LineChart, perm: 'indicators.view' },
   { tenantSafe: true, label: 'Support', href: '/support', icon: HeadphonesIcon, perm: 'tickets.view' },
-  { label: 'Employees', href: '/employees', icon: UserCog, perm: '_super_admin' },
+  // A sub-broker manages their own team here (staff.manage); platform: super admin.
+  { tenantSafe: true, label: 'Employees', href: '/employees', icon: UserCog, perm: '_super_admin', tenantPerm: 'staff.manage' },
   { label: 'Sub-brokers', href: '/sub-admins', icon: ShieldCheck, perm: '_super_admin' },
   // No perm: a sub-admin edits its own brand, a super-admin the platform's.
   // NOT tenantSafe any more. A tenant still OWNS a brand — their row carries it
@@ -100,7 +113,9 @@ const NAV_ITEMS: NavItem[] = [
   // under Sub-admins → [tenant] → Branding.
   { label: 'Whitelabel', href: '/branding', icon: Palette, perm: '_super_admin' },
   { label: 'Whitelabel-List', href: '/white-labels', icon: Globe, perm: '_super_admin' },
-  { label: 'Settings', href: '/settings', icon: Settings, perm: '_super_admin' },
+  // Platform staff: the super admin's page as before. A sub-broker (settings.view) gets
+  // the same page limited to the settings they may set for their own clients.
+  { tenantSafe: true, label: 'Settings', href: '/settings', icon: Settings, perm: '_super_admin', tenantPerm: 'settings.view' },
 ];
 
 export default function AdminSidebar({
@@ -189,9 +204,8 @@ export default function AdminSidebar({
      it, get "not available to white-label sub-admins", and reasonably conclude
      the product is broken. */
   // A sub_admin sees a section only when it is pool-scoped (tenantSafe) AND
-  // they were granted its permission. Platform-wide sections (banks, config,
-  // bonus, banners, IB, social) are refused to sub-admins by the API whatever
-  // was ticked, so they are never offered here.
+  // they were granted its permission (tenantPerm when it differs). Sub-brokers
+  // and Whitelabel remain platform-only.
   // Until /auth/me answers, a sub-admin's role is unknown; nothing is shown
   // rather than the optimistic full menu.
   const isPlatformStaff = role === 'admin' || role === 'super_admin';
@@ -199,7 +213,7 @@ export default function AdminSidebar({
     ? []
     : NAV_ITEMS
       .filter(item => isPlatformStaff || item.tenantSafe)
-      .filter(item => hasAccess(item.perm));
+      .filter(item => hasAccess(isPlatformStaff ? item.perm : (item.tenantPerm ?? item.perm)));
 
   return (
     <div className={cn(

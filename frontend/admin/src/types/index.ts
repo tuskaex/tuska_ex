@@ -350,6 +350,16 @@ export interface TenantBranding {
   /** Theme colour `#RRGGBB`; null means the platform blue. */
   brand_color?: string | null;
   admin_color?: string | null;
+  /** Their public website on their domain; off = the domain opens login. */
+  website_enabled?: boolean;
+  company_legal_name?: string | null;
+  company_address?: string | null;
+  website_headline?: string | null;
+  website_subheadline?: string | null;
+  website_about?: string | null;
+  /** light | dark | bold | minimal | soft | corporate; null = automatic. */
+  website_template?: string | null;
+  website_seed?: number | null;
   smtp_host: string | null;
   smtp_port: number | null;
   smtp_user: string | null;

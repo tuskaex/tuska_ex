@@ -26,7 +26,7 @@ from .api import (
     websocket_manager, social, business, portfolio, profile, support,
     notifications, banners, trading_catalog, followers, lp_receiver,
     share, algo_connector, algo_keys, algo_market_data, algo_terminal,
-    brokers, indicators,
+    brokers, indicators, site,
 )
 from .engines.sltp_engine import sltp_engine
 from .engines.copy_engine import copy_engine
@@ -350,6 +350,8 @@ app.include_router(lp_receiver.router, prefix="/api/lp", tags=["LP Receiver"])
 app.include_router(share.router, prefix="/api/v1", tags=["Share Trade"])
 app.include_router(share.public_router, prefix="/api/v1/public", tags=["Public Share"])
 app.include_router(brokers.router, prefix="/api/v1/public", tags=["Brokers"])
+# A sub-broker's own website (account types, quotes) — by requesting host.
+app.include_router(site.router, prefix="/api/v1/public", tags=["Broker website"])
 # Algo Connector. Key management is JWT/cookie-auth and rides the /api/v1 proxy;
 # the bot-facing trade + market-data API is X-Api-Key/X-Api-Secret authed and lives
 # under a separate /api/algo namespace (no v1) — bots never send a JWT.
@@ -491,6 +493,7 @@ async def price_stream(websocket: WebSocket, token: str | None = Query(default=N
         await websocket.close(code=4003, reason="Origin not allowed")
         return
     effective = _ws_token_from_websocket(websocket, token)
+    user = None
     if effective:
         user = _verify_ws_token(effective)
         if not user:
@@ -500,6 +503,14 @@ async def price_stream(websocket: WebSocket, token: str | None = Query(default=N
     await websocket.accept()
     pubsub = redis_client.pubsub()
     await pubsub.subscribe(PriceChannel.PRICE_CHANNEL)
+
+    # A sub-broker's client with their sub-broker's own spread gets every tick
+    # re-quoted (tenant_quotes) so the terminal shows the price they fill at.
+    from packages.common.src import tenant_quotes
+    tenant_owner = None
+    if user:
+        async with AsyncSessionLocal() as _db:
+            tenant_owner = await tenant_quotes.owner_of_user(_db, user["user_id"])
 
     try:
         ping_interval = 30
@@ -511,6 +522,14 @@ async def price_stream(websocket: WebSocket, token: str | None = Query(default=N
             # further behind — tens of seconds after a minute — while clients
             # showed it as "live".
             latest = await _drain_latest(pubsub, _price_key)
+            if tenant_owner is not None and latest:
+                async with AsyncSessionLocal() as _db:
+                    if await tenant_quotes.owner_has_spreads(_db, tenant_owner):
+                        for k, data in list(latest.items()):
+                            try:
+                                latest[k] = json.dumps(await tenant_quotes.rewrite_tick(_db, tenant_owner, json.loads(data)))
+                            except (ValueError, TypeError):
+                                pass
             for data in latest.values():
                 await websocket.send_text(data)
 

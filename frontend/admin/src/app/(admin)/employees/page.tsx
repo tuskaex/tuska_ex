@@ -6,6 +6,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { cn } from '@/lib/utils';
 import { Loader2, Plus, Pencil, Trash2, RefreshCw, UserCog, Activity, LogIn, ShieldCheck, Copy, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
+import TeamManager from './TeamManager';
 
 interface Employee {
   id: string;
@@ -34,7 +35,7 @@ interface ActivityLog {
 
 const EMPTY_FORM = { email: '', full_name: '', role: 'support', phone: '', password: '' };
 
-export default function EmployeesPage() {
+function PlatformEmployeesPage() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
@@ -502,4 +503,15 @@ export default function EmployeesPage() {
       )}
     </>
   );
+}
+
+
+/** Platform staff manage the platform's employees; a sub-broker manages their own team. */
+export default function EmployeesPage() {
+  const [role, setRole] = useState<string | null>(null);
+  useEffect(() => {
+    adminApi.get<{ role?: string }>('/auth/me').then((me) => setRole(me?.role || '')).catch(() => setRole(''));
+  }, []);
+  if (role === null) return null;
+  return role === 'sub_admin' ? <TeamManager /> : <PlatformEmployeesPage />;
 }

@@ -186,7 +186,13 @@ async def start_pending_registration(
             status_code=503,
             detail="Platform is under maintenance. Registrations are temporarily disabled.",
         )
-    if not await get_bool_setting("allow_new_registrations", True):
+    # The sub-broker this signup joins (by host / referral code) may close
+    # registrations or skip email verification for their own site.
+    from .tenant_resolver import resolve_signup_owner
+    signup_owner, _origin, _code_was_tenant = await resolve_signup_owner(
+        referral_code=referral_code, request=request, db=db,
+    )
+    if not await get_bool_setting("allow_new_registrations", True, owner_id=signup_owner):
         raise HTTPException(status_code=403, detail="New registrations are currently disabled")
 
     # ── Verification switched off ────────────────────────────────────────
@@ -203,7 +209,7 @@ async def start_pending_registration(
     # A setting rather than deleted code, so turning it back on is a toggle and
     # not a deploy. Default True — an operator who never touches it keeps the
     # OTP flow exactly as it was.
-    if not await get_bool_setting("require_email_verification", True):
+    if not await get_bool_setting("require_email_verification", True, owner_id=signup_owner):
         from .auth_service import register_user
 
         return await register_user(

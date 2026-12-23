@@ -281,6 +281,8 @@ async def calc_account_equity(
     for pos in positions:
         try:
             bid, ask = await get_current_price(pos.instrument.symbol)
+            from .tenant_quotes import client_quote
+            bid, ask = await client_quote(db, account.user_id, pos.instrument.symbol, bid, ask)
             price = bid if pos.side == OrderSide.BUY else ask
             unrealised += calc_position_pnl(
                 pos.side, pos.open_price, price,

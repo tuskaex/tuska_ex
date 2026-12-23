@@ -52,13 +52,36 @@ def _spread_type_to_db(st: str) -> str:
     return "pips"
 
 
+def _owner_clause(column, owner):
+    return column.is_(None) if owner is None else column == owner
+
+
+async def _rows_by_key(db: AsyncSession, model, owner) -> dict:
+    """{instrument_id | 'seg:<id>' | 'default': row} for one owner's enabled
+    instrument/segment/default rows (user and account-group rows excluded)."""
+    rows = (await db.execute(select(model).where(
+        model.is_enabled == True,
+        model.user_id.is_(None),
+        model.account_group_id.is_(None),
+        _owner_clause(model.owner_admin_id, owner),
+    ))).scalars().all()
+    out: dict = {}
+    for r in rows:
+        key = str(r.instrument_id) if r.instrument_id else f"seg:{r.segment_id}" if r.segment_id else "default"
+        out[key] = r
+    return out
+
+
 async def build_admin_instrument_items(
     db: AsyncSession,
     *,
     include_inactive: bool = True,
     search: Optional[str] = None,
     segment_filter: Optional[str] = None,
+    owner: Optional[uuid.UUID] = None,
 ) -> dict:
+    """owner=None: the platform's view. owner=<sub-broker>: their own rows,
+    with the platform's shown wherever they haven't set one (what applies)."""
     q = select(Instrument).order_by(Instrument.symbol)
     if not include_inactive:
         q = q.where(Instrument.is_active == True)
@@ -78,26 +101,17 @@ async def build_admin_instrument_items(
     seg_q = await db.execute(select(InstrumentSegment))
     segments = {str(s.id): s for s in seg_q.scalars().all()}
 
-    charges_q = await db.execute(select(ChargeConfig).where(ChargeConfig.is_enabled == True))
-    charges = charges_q.scalars().all()
-    charge_map: dict = {}
-    for c in charges:
-        key = str(c.instrument_id) if c.instrument_id else f"seg:{c.segment_id}" if c.segment_id else "default"
-        charge_map[key] = {"type": c.charge_type, "value": float(c.value or 0)}
-
-    spreads_q = await db.execute(select(SpreadConfig).where(SpreadConfig.is_enabled == True))
-    spreads = spreads_q.scalars().all()
-    spread_map: dict = {}
-    for s in spreads:
-        key = str(s.instrument_id) if s.instrument_id else f"seg:{s.segment_id}" if s.segment_id else "default"
-        spread_map[key] = {"type": s.spread_type, "value": float(s.value or 0)}
-
-    swaps_q = await db.execute(select(SwapConfig).where(SwapConfig.is_enabled == True))
-    swaps = swaps_q.scalars().all()
-    swap_map: dict = {}
-    for sw in swaps:
-        key = str(sw.instrument_id) if sw.instrument_id else f"seg:{sw.segment_id}" if sw.segment_id else "default"
-        swap_map[key] = {"long": float(sw.swap_long or 0), "short": float(sw.swap_short or 0), "free": sw.swap_free}
+    charge_rows = await _rows_by_key(db, ChargeConfig, None)
+    spread_rows = await _rows_by_key(db, SpreadConfig, None)
+    swap_rows = await _rows_by_key(db, SwapConfig, None)
+    if owner is not None:
+        charge_rows.update(await _rows_by_key(db, ChargeConfig, owner))
+        spread_rows.update(await _rows_by_key(db, SpreadConfig, owner))
+        swap_rows.update(await _rows_by_key(db, SwapConfig, owner))
+    charge_map = {k: {"type": c.charge_type, "value": float(c.value or 0)} for k, c in charge_rows.items()}
+    spread_map = {k: {"type": sp.spread_type, "value": float(sp.value or 0)} for k, sp in spread_rows.items()}
+    swap_map = {k: {"long": float(sw.swap_long or 0), "short": float(sw.swap_short or 0), "free": sw.swap_free}
+                for k, sw in swap_rows.items()}
 
     ic_q = await db.execute(select(InstrumentConfig))
     ic_by_inst = {str(x.instrument_id): x for x in ic_q.scalars().all()}
@@ -127,7 +141,7 @@ async def build_admin_instrument_items(
             or default_spread
             or {"type": "pips", "value": 0.0}
         )
-        if ic and ic.commission_value is not None:
+        if owner is None and ic and ic.commission_value is not None:
             adb = "commission_per_lot"
             ct = (ic.commission_type or "per_lot").lower()
             if ct == "per_trade":
@@ -190,7 +204,16 @@ async def upsert_instrument_config(
     body: dict,
     admin_id: Optional[uuid.UUID],
     ip: Optional[str],
+    owner: Optional[uuid.UUID] = None,
 ) -> Instrument:
+    """owner=None edits the platform's rows and the instrument's own settings.
+    owner=<sub-broker> edits only that sub-broker's commission, spread and swap
+    rows; price impact, lot limits, leverage and enable/disable stay the
+    platform's (one row per instrument)."""
+    if owner is not None:
+        body = {k: v for k, v in body.items()
+                if k in ("commission", "commission_type", "spread", "spread_type",
+                         "swap_long", "swap_short", "swap_free", "triple_swap_day")}
     inst_q = await db.execute(select(Instrument).where(Instrument.id == instrument_id))
     inst = inst_q.scalar_one_or_none()
     if not inst:
@@ -233,6 +256,8 @@ async def upsert_instrument_config(
             delete(ChargeConfig).where(
                 ChargeConfig.instrument_id == instrument_id,
                 ChargeConfig.scope == "instrument",
+                ChargeConfig.user_id.is_(None),
+                _owner_clause(ChargeConfig.owner_admin_id, owner),
             )
         )
         if commission is None:
@@ -250,6 +275,7 @@ async def upsert_instrument_config(
                 ChargeConfig(
                     scope="instrument",
                     instrument_id=instrument_id,
+                    owner_admin_id=owner,
                     charge_type=_charge_type_to_db(commission_type),
                     value=Decimal(str(commission)),
                     is_enabled=True,
@@ -263,6 +289,8 @@ async def upsert_instrument_config(
             delete(SpreadConfig).where(
                 SpreadConfig.instrument_id == instrument_id,
                 SpreadConfig.scope == "instrument",
+                SpreadConfig.user_id.is_(None),
+                _owner_clause(SpreadConfig.owner_admin_id, owner),
             )
         )
         if spread is None:
@@ -274,6 +302,7 @@ async def upsert_instrument_config(
                 SpreadConfig(
                     scope="instrument",
                     instrument_id=instrument_id,
+                    owner_admin_id=owner,
                     spread_type=_spread_type_to_db(spread_type),
                     value=Decimal(str(spread)),
                     is_enabled=True,
@@ -297,6 +326,8 @@ async def upsert_instrument_config(
             delete(SwapConfig).where(
                 SwapConfig.instrument_id == instrument_id,
                 SwapConfig.scope == "instrument",
+                SwapConfig.user_id.is_(None),
+                _owner_clause(SwapConfig.owner_admin_id, owner),
             )
         )
 
@@ -308,6 +339,7 @@ async def upsert_instrument_config(
                 SwapConfig(
                     scope="instrument",
                     instrument_id=instrument_id,
+                    owner_admin_id=owner,
                     swap_long=Decimal(str(sl)) if sl is not None else Decimal("0"),
                     swap_short=Decimal(str(ss)) if ss is not None else Decimal("0"),
                     triple_swap_day=body.get("triple_swap_day", 3),

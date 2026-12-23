@@ -14,6 +14,8 @@ from packages.common.src.admin_schemas import (
 )
 from instrument_service import build_admin_instrument_items, upsert_instrument_config
 from dependencies import write_audit_log
+from packages.common.src.models import AccountGroup, User
+from packages.common.src.tenant_scope import owned_by
 
 
 async def list_config_instruments(
@@ -21,10 +23,30 @@ async def list_config_instruments(
     search: str | None,
     segment: str | None,
     include_inactive: bool,
+    owner=None,
 ) -> dict:
     return await build_admin_instrument_items(
-        db, include_inactive=include_inactive, search=search, segment_filter=segment,
+        db, include_inactive=include_inactive, search=search, segment_filter=segment, owner=owner,
     )
+
+
+async def _check_refs(db: AsyncSession, configs, owner) -> None:
+    """A sub-broker's rows may only target their own clients and their own
+    account types; otherwise one row would apply to other owners' clients."""
+    if owner is None:
+        return
+    user_ids = {uuid.UUID(c.user_id) for c in configs if c.user_id}
+    group_ids = {uuid.UUID(c.account_group_id) for c in configs if c.account_group_id}
+    if user_ids:
+        ok = set((await db.execute(select(User.id).where(
+            User.id.in_(user_ids), User.assigned_admin_id == owner))).scalars().all())
+        if user_ids - ok:
+            raise HTTPException(status_code=400, detail="A rule targets a client outside your clients.")
+    if group_ids:
+        ok = set((await db.execute(select(AccountGroup.id).where(
+            AccountGroup.id.in_(group_ids), AccountGroup.owner_admin_id == owner))).scalars().all())
+        if group_ids - ok:
+            raise HTTPException(status_code=400, detail="A rule targets an account type that isn't yours.")
 
 
 async def update_instrument_config(
@@ -33,10 +55,11 @@ async def update_instrument_config(
     admin_id: uuid.UUID,
     ip_address: str | None,
     db: AsyncSession,
+    owner=None,
 ) -> dict:
     try:
         inst = await upsert_instrument_config(
-            db, instrument_id, body, admin_id, ip_address,
+            db, instrument_id, body, admin_id, ip_address, owner=owner,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -50,8 +73,10 @@ async def update_instrument_config(
     return {"message": f"{inst.symbol} config updated successfully"}
 
 
-async def list_charges(db: AsyncSession) -> list:
-    result = await db.execute(select(ChargeConfig).order_by(ChargeConfig.scope))
+async def list_charges(db: AsyncSession, owner=None) -> list:
+    result = await db.execute(
+        select(ChargeConfig).where(owned_by(ChargeConfig.owner_admin_id, owner)).order_by(ChargeConfig.scope)
+    )
     configs = result.scalars().all()
     return [
         ChargeConfigOut(
@@ -75,11 +100,15 @@ async def update_charges(
     admin_id: uuid.UUID,
     ip_address: str | None,
     db: AsyncSession,
+    owner=None,
 ) -> dict:
-    await db.execute(delete(ChargeConfig))
+    await _check_refs(db, body.configs, owner)
+    # Replace only the caller's own rows (a sub-broker's, or the platform's).
+    await db.execute(delete(ChargeConfig).where(owned_by(ChargeConfig.owner_admin_id, owner)))
 
     for cfg in body.configs:
         new_cfg = ChargeConfig(
+            owner_admin_id=owner,
             scope=cfg.scope,
             segment_id=uuid.UUID(cfg.segment_id) if cfg.segment_id else None,
             instrument_id=uuid.UUID(cfg.instrument_id) if cfg.instrument_id else None,
@@ -99,8 +128,10 @@ async def update_charges(
     return {"message": f"{len(body.configs)} charge configs saved"}
 
 
-async def list_spreads(db: AsyncSession) -> list:
-    result = await db.execute(select(SpreadConfig).order_by(SpreadConfig.scope))
+async def list_spreads(db: AsyncSession, owner=None) -> list:
+    result = await db.execute(
+        select(SpreadConfig).where(owned_by(SpreadConfig.owner_admin_id, owner)).order_by(SpreadConfig.scope)
+    )
     configs = result.scalars().all()
     return [
         SpreadConfigOut(
@@ -124,11 +155,15 @@ async def update_spreads(
     admin_id: uuid.UUID,
     ip_address: str | None,
     db: AsyncSession,
+    owner=None,
 ) -> dict:
-    await db.execute(delete(SpreadConfig))
+    await _check_refs(db, body.configs, owner)
+    # Replace only the caller's own rows (a sub-broker's, or the platform's).
+    await db.execute(delete(SpreadConfig).where(owned_by(SpreadConfig.owner_admin_id, owner)))
 
     for cfg in body.configs:
         new_cfg = SpreadConfig(
+            owner_admin_id=owner,
             scope=cfg.scope,
             segment_id=uuid.UUID(cfg.segment_id) if cfg.segment_id else None,
             instrument_id=uuid.UUID(cfg.instrument_id) if cfg.instrument_id else None,
@@ -149,8 +184,10 @@ async def update_spreads(
     return {"message": f"{len(body.configs)} spread configs saved"}
 
 
-async def list_swaps(db: AsyncSession) -> list:
-    result = await db.execute(select(SwapConfig).order_by(SwapConfig.scope))
+async def list_swaps(db: AsyncSession, owner=None) -> list:
+    result = await db.execute(
+        select(SwapConfig).where(owned_by(SwapConfig.owner_admin_id, owner)).order_by(SwapConfig.scope)
+    )
     configs = result.scalars().all()
     return [
         SwapConfigOut(
@@ -176,11 +213,15 @@ async def update_swaps(
     admin_id: uuid.UUID,
     ip_address: str | None,
     db: AsyncSession,
+    owner=None,
 ) -> dict:
-    await db.execute(delete(SwapConfig))
+    await _check_refs(db, body.configs, owner)
+    # Replace only the caller's own rows (a sub-broker's, or the platform's).
+    await db.execute(delete(SwapConfig).where(owned_by(SwapConfig.owner_admin_id, owner)))
 
     for cfg in body.configs:
         new_cfg = SwapConfig(
+            owner_admin_id=owner,
             scope=cfg.scope,
             segment_id=uuid.UUID(cfg.segment_id) if cfg.segment_id else None,
             instrument_id=uuid.UUID(cfg.instrument_id) if cfg.instrument_id else None,

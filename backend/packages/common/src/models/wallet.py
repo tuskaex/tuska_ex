@@ -31,6 +31,9 @@ class BankAccount(Base):
     is_active = Column(Boolean, default=True)
     rotation_order = Column(Integer, default=0)
     last_used_at = Column(DateTime(timezone=True))
+    # NULL = the platform's bank; otherwise the sub-broker who owns it. Their
+    # clients deposit to it (see wallet_service._get_bank_for_tier).
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 
@@ -169,6 +172,9 @@ class AdminDepositWallet(Base):
     address = Column(String(64), nullable=False)
     min_confirmations = Column(Integer, nullable=False, default=12)
     is_active = Column(Boolean, default=True, nullable=False)
+    # NULL = the platform's wallet; otherwise the sub-broker whose clients
+    # deposit to it. One active row per (owner, network, asset).
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
 
     # Smart-contract integration (nullable until Phase 2 ships).
     contract_address = Column(String(64), nullable=True)
@@ -211,6 +217,8 @@ class ChargeConfig(Base):
     account_group_id = Column(UUID(as_uuid=True), ForeignKey("account_groups.id"))
     charge_type = Column(String(30), nullable=False)
     value = Column(Numeric(18, 8), nullable=False)
+    # NULL = a platform row; otherwise the sub-broker whose clients it applies to.
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     is_enabled = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -227,6 +235,8 @@ class SpreadConfig(Base):
     account_group_id = Column(UUID(as_uuid=True), ForeignKey("account_groups.id"))
     spread_type = Column(String(20), nullable=False)
     value = Column(Numeric(18, 8), nullable=False)
+    # NULL = a platform row; otherwise the sub-broker whose clients it applies to.
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     is_enabled = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -245,6 +255,8 @@ class SwapConfig(Base):
     swap_short = Column(Numeric(18, 8), default=0)
     triple_swap_day = Column(Integer, default=3)
     swap_free = Column(Boolean, default=False)
+    # NULL = a platform row; otherwise the sub-broker whose clients it applies to.
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     is_enabled = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -86,13 +86,16 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   },
   {
     key: 'book',
+    defaultForNewTenant: true,
     label: 'Book Management',
     // `platformWide` dropped: book_service now applies the same scope_filter
     // as the Users page, so A/B book stats, the user list and the A-book trade
     // views all show the caller's own pool. Shares trades.view with the Trades
     // row above, so the two tick together.
-    hint: 'A/B book for their own clients — granted with Trades',
-    perms: ['trades.view'],
+    // trades.manage moves their own clients between A and B book
+    // (PUT /book/users/.../book-type, scoped to the pool server-side).
+    hint: 'A/B book for their own clients — includes Trades',
+    perms: ['trades.view', 'trades.manage'],
   },
   {
     key: 'deposits',
@@ -120,51 +123,46 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   },
   {
     key: 'banks',
+    defaultForNewTenant: true,
     label: 'Banks',
-    hint: '⚠ Platform deposit banks — not per-tenant yet',
+    // Per sub-broker: their clients deposit to these; until they add one, the
+    // platform's banks are shown so deposits keep working.
+    hint: 'Their own deposit banks, UPI and QR codes',
     perms: ['banks.view', 'banks.create', 'banks.update'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
   },
   {
     key: 'account_types',
+    defaultForNewTenant: true,
     label: 'Account types',
-    hint: '⚠ Platform account tiers — edits apply to every tenant',
-    perms: ['config.view'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
+    // Shares config.* with Config, so the two tick together.
+    hint: 'Their own account types; their clients are offered these once any exist',
+    perms: ['config.view', 'config.update'],
   },
   {
     key: 'config',
+    defaultForNewTenant: true,
     label: 'Config',
-    hint: '⚠ Charges, spreads, swaps — edits apply to every tenant',
-    perms: ['config.view'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
+    // Shares config.* with Account types.
+    hint: 'Their own charges, spreads and swaps, applied to their own clients',
+    perms: ['config.view', 'config.update'],
   },
   {
     key: 'social',
+    defaultForNewTenant: true,
     label: 'Social',
-    hint: '⚠ Platform-wide — shows every tenant',
+    hint: 'Copy-trading masters and PAMM among their own clients',
     perms: ['social.view', 'social.manage'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
   },
   {
     key: 'business',
+    defaultForNewTenant: true,
     label: 'Business',
-    hint: '⚠ IB, MLM and copy programs run platform-wide',
+    hint: 'Their own IB program, commission plans and MLM split',
     perms: ['ib.view', 'ib.manage'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
   },
   {
     key: 'analytics',
+    defaultForNewTenant: true,
     label: 'Analytics',
     hint: 'Revenue, exposure and P&L for their own clients',
     perms: ['exposure.view'],
@@ -178,33 +176,25 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   },
   {
     key: 'admin_audit',
+    defaultForNewTenant: true,
     label: 'Admin audit logs',
-    // Was ['audit_logs.view'] — the same string as the Audit logs row above,
-    // which is scoped to the tenant's own clients. Ticking one ticked both, so
-    // a tenant granted their own activity trail also got every admin's actions
-    // across every tenant. The route now refuses a sub_admin outright.
-    perms: [],
-    available: false,
-    unavailableReason:
-      'Platform administration — spans every admin, on every tenant',
+    // Its own permission: audit_logs.view (above) is the clients' trail.
+    hint: 'Actions taken in their own admin panel',
+    perms: ['admin_audit_logs.view'],
   },
   {
     key: 'bonus',
+    defaultForNewTenant: true,
     label: 'Bonus',
-    hint: '⚠ Platform bonus templates — not per-tenant yet',
+    hint: 'Their own bonus offers, paid only to their own clients',
     perms: ['bonus.view', 'bonus.create', 'bonus.update'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
   },
   {
     key: 'banners',
+    defaultForNewTenant: true,
     label: 'Banners',
-    hint: '⚠ Platform banners — not per-tenant yet',
+    hint: 'Their own banners on their clients’ dashboard',
     perms: ['banners.view', 'banners.create', 'banners.update', 'banners.delete'],
-    platformWide: true,
-    available: false,
-    unavailableReason: SHARED_BY_ALL_TENANTS,
   },
   {
     key: 'indicators',
@@ -224,17 +214,19 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   },
   {
     key: 'employees',
+    defaultForNewTenant: true,
     label: 'Employees',
-    perms: [],
-    available: false,
-    unavailableReason: NO_TENANT_COLUMN,
+    // Their own team: staff who sign in to their panel, capped at their access.
+    hint: 'Add staff to their own panel, with up to their own access',
+    perms: ['staff.manage'],
   },
   {
     key: 'settings',
+    defaultForNewTenant: true,
     label: 'Settings',
-    perms: [],
-    available: false,
-    unavailableReason: NO_TENANT_COLUMN,
+    // Only the tenant-overridable settings, and only ever tighter than the platform's.
+    hint: 'Registrations, deposits/withdrawals on-off, trade limits and stop-out for their clients',
+    perms: ['settings.view', 'settings.edit'],
   },
 
   {

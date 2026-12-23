@@ -29,10 +29,6 @@ def _apply_filters(
     date_from: date | None,
     date_to: date | None,
 ):
-    # A sub-broker's actions concern its own clients, which the platform has no
-    # hand in, so the platform's log leaves them out.
-    tenant_operators = select(User.id).where(User.role == "sub_admin").scalar_subquery()
-    stmt = stmt.where(or_(AuditLog.admin_id.is_(None), AuditLog.admin_id.notin_(tenant_operators)))
     if admin_id:
         stmt = stmt.where(AuditLog.admin_id == admin_id)
     if action:
@@ -55,8 +51,21 @@ async def list_admin_audit_logs(
     date_from: date | None,
     date_to: date | None,
     db: AsyncSession,
+    tenant_id: uuid.UUID | None = None,
 ) -> PaginatedResponse:
-    base = select(AuditLog, User).join(User, AuditLog.admin_id == User.id, isouter=True)
+    """tenant_id set = a sub-broker's view: only actions in their own panel.
+
+    The platform's view leaves out actions taken inside a sub-broker's panel
+    (by the sub-broker or their staff): those concern the sub-broker's own
+    clients, which the platform has no hand in."""
+    if tenant_id is not None:
+        tenant_crit = AuditLog.tenant_id == tenant_id
+    else:
+        tenant_operators = select(User.id).where(
+            User.role.in_(("sub_admin", "tenant_staff"))
+        ).scalar_subquery()
+        tenant_crit = or_(AuditLog.admin_id.is_(None), AuditLog.admin_id.notin_(tenant_operators))
+    base = select(AuditLog, User).join(User, AuditLog.admin_id == User.id, isouter=True).where(tenant_crit)
     base = _apply_filters(
         base, admin_id=admin_id, action=action, entity_type=entity_type,
         date_from=date_from, date_to=date_to,
@@ -64,7 +73,7 @@ async def list_admin_audit_logs(
 
     count_q = select(func.count()).select_from(
         _apply_filters(
-            select(AuditLog), admin_id=admin_id, action=action, entity_type=entity_type,
+            select(AuditLog).where(tenant_crit), admin_id=admin_id, action=action, entity_type=entity_type,
             date_from=date_from, date_to=date_to,
         ).subquery()
     )
@@ -96,11 +105,13 @@ async def list_admin_audit_logs(
     return PaginatedResponse(items=items, total=total, page=page, per_page=per_page)
 
 
-async def list_distinct_actions(db: AsyncSession) -> list[str]:
+async def list_distinct_actions(db: AsyncSession, tenant_id: uuid.UUID | None = None) -> list[str]:
     """Distinct action strings seen in the audit log — used to populate
     the filter dropdown on the admin browser so admins don't have to
     guess action names."""
     rows = (await db.execute(
-        select(AuditLog.action).distinct().order_by(AuditLog.action)
+        select(AuditLog.action)
+        .where((AuditLog.tenant_id == tenant_id) if tenant_id is not None else True)
+        .distinct().order_by(AuditLog.action)
     )).all()
     return [r[0] for r in rows if r[0]]

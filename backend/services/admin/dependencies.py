@@ -27,7 +27,7 @@ EMPLOYEE_ROLE_PERMISSIONS = {
         "tickets.view", "tickets.reply", "tickets.assign",
         "users.view", "deposits.view", "withdrawals.view",
         "kyc.view", "kyc.manage",
-        "audit_logs.view",
+        "audit_logs.view", "admin_audit_logs.view",
     },
     "finance": {
         "deposits.view", "deposits.approve", "deposits.reject",
@@ -41,7 +41,7 @@ EMPLOYEE_ROLE_PERMISSIONS = {
         "trades.view", "positions.view", "users.view",
         "users.ban", "users.block_trading", "users.kill_switch",
         "analytics.view", "exposure.view",
-        "audit_logs.view",
+        "audit_logs.view", "admin_audit_logs.view",
     },
     "marketing": {
         "banners.view", "banners.create", "banners.update", "banners.delete",
@@ -68,11 +68,14 @@ EMPLOYEE_ROLE_PERMISSIONS = {
     # authorise on brand ownership (assert_brand_owner), not on a permission,
     # so a tenant can always manage their own brand.
     "sub_admin": set(),
+    # A sub-broker's own staff: exactly the extra_permissions their sub-broker
+    # gave them, capped at the sub-broker's own (see require_permission).
+    "tenant_staff": set(),
 }
 
 # Roles that reach the admin API at all. 'sub_admin' is here so a tenant
 # operator can sign in; it is NOT in ADMIN_BYPASS_ROLES below.
-ADMIN_LOGIN_ROLES = ["admin", "super_admin", "sub_admin"]
+ADMIN_LOGIN_ROLES = ["admin", "super_admin", "sub_admin", "tenant_staff"]
 
 # Roles for which require_permission() short-circuits.
 #
@@ -81,6 +84,59 @@ ADMIN_LOGIN_ROLES = ["admin", "super_admin", "sub_admin"]
 # staff member" — adding sub_admin would hand every tenant operator the whole
 # platform and make assert_user_in_scope pointless.
 ADMIN_BYPASS_ROLES = ("admin", "super_admin")
+
+# Staff who work inside a sub-broker's panel (users.assigned_admin_id = the
+# sub-broker). Their actions belong to that sub-broker's tenant.
+TENANT_STAFF_ROLES = ("tenant_staff",)
+
+# Anyone who works inside a sub-broker's panel: the sub-broker and their staff.
+TENANT_ADMIN_ROLES = ("sub_admin",) + TENANT_STAFF_ROLES
+
+
+def is_tenant_admin(admin) -> bool:
+    return getattr(admin, "role", None) in TENANT_ADMIN_ROLES
+
+
+def tenant_of(admin):
+    """The sub-broker whose pool this admin works in, or None for platform staff."""
+    role = getattr(admin, "role", None)
+    if role == "sub_admin":
+        return admin.id
+    if role in TENANT_STAFF_ROLES:
+        return admin.assigned_admin_id
+    return None
+
+# Every permission a white-label sub_admin may hold: the ones whose routes
+# confine the data to the tenant's own pool (require_user_in_scope,
+# require_owned_row, or a scope_filter'd service). The grant form's options
+# come from frontend/admin/src/app/(admin)/sub-admins/permissions.ts and must
+# stay a subset of this. Anything else is refused on save, so a stray "*" or a
+# platform-only permission can never be stored on a tenant.
+TENANT_GRANTABLE_PERMISSIONS = frozenset({
+    "analytics.view",                                        # Dashboard
+    "users.view",                                            # Users
+    "kyc.view", "kyc.manage",                                # Identity verification
+    "trades.view", "positions.view", "orders.view",          # Trades
+    "trades.manage",                                         # Book Management (A/B)
+    "deposits.view", "deposits.approve", "deposits.reject",  # Deposits / Transactions
+    "withdrawals.view", "withdrawals.approve", "withdrawals.reject",
+    "exposure.view",                                         # Analytics
+    "audit_logs.view", "admin_audit_logs.view",                                       # Audit logs
+    "tickets.view", "tickets.reply", "tickets.assign",       # Support
+    "users.add_fund", "users.deduct_fund",                   # Adjust balances
+    "users.ban", "users.block_trading", "users.kill_switch", # Risk controls
+    "trades.create", "trades.modify", "trades.close",        # Dealing desk
+    "users.impersonate", "users.delete",
+    "banks.view", "banks.create", "banks.update",            # Banks (own banks only)
+    "bonus.view", "bonus.create", "bonus.update",            # Bonus (own offers)
+    "banners.view", "banners.create", "banners.update", "banners.delete",  # Banners
+    "social.view", "social.manage",                          # Social (own clients' masters)
+    "ib.view", "ib.manage",                                  # Business (own IB program)
+    "admin_audit_logs.view",                                 # Admin audit logs (own panel)
+    "config.view", "config.update",                          # Account types + Config (own)
+    "settings.view", "settings.edit",                        # Settings (tenant-overridable only)
+    "staff.manage",                                          # Employees: their own team (owner only)
+})
 
 
 ADMIN_COOKIE_NAME = "fx_admin"
@@ -166,12 +222,22 @@ async def get_platform_admin(admin: User = Depends(get_current_admin)) -> User:
     (a tenant edits its own), auth (it must reach login and /me), or
     notifications (already scoped to the caller's own id).
     """
-    if admin.role == "sub_admin":
+    if is_tenant_admin(admin):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This section belongs to the platform, not to a white-label sub-admin.",
         )
     return admin
+
+
+async def _owner_permissions(db: AsyncSession, owner_id) -> set:
+    """Active sub-broker's extra_permissions (empty if blocked / missing)."""
+    if owner_id is None:
+        return set()
+    emp = (await db.execute(
+        select(Employee).where(Employee.user_id == owner_id, Employee.is_active == True)  # noqa: E712
+    )).scalar_one_or_none()
+    return set(emp.extra_permissions or []) if emp else set()
 
 
 def require_permission(permission: str, *, tenant_safe: bool = False):
@@ -220,6 +286,9 @@ def require_permission(permission: str, *, tenant_safe: bool = False):
             role_perms = EMPLOYEE_ROLE_PERMISSIONS.get(employee.role, set())
             extra = set(employee.extra_permissions or [])
             effective = role_perms | extra
+            if admin.role in TENANT_STAFF_ROLES:
+                # Never more than their sub-broker holds right now (and never '*').
+                effective = (effective & await _owner_permissions(db, admin.assigned_admin_id)) - {"*"}
             if "*" in effective or permission in effective:
                 return admin
 
@@ -239,7 +308,7 @@ def require_platform_permission(permission: str):
     data, and let them edit settings the parent's own clients run on.
     """
     async def _dep(admin: User = Depends(require_permission(permission))) -> User:
-        if admin.role == "sub_admin":
+        if is_tenant_admin(admin):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="This section belongs to the platform, not to a white-label sub-admin.",
@@ -280,13 +349,17 @@ def scope_filter(admin: User):
     itself from the Sub-brokers screen (sub_admin_service), which is the one
     deliberate window onto a tenant's pool.
     """
-    if admin.role == "sub_admin":
-        return User.assigned_admin_id == admin.id
+    if is_tenant_admin(admin):
+        # The sub-broker's clients — not their staff, who share the pool id.
+        return and_(
+            User.assigned_admin_id == tenant_of(admin),
+            or_(User.role.is_(None), User.role.notin_(TENANT_STAFF_ROLES)),
+        )
     # Tenant operators also carry a NULL assigned_admin_id; they are managed
     # under Sub-admins, not counted as the platform's own clients.
     return and_(
         User.assigned_admin_id.is_(None),
-        or_(User.role.is_(None), User.role != "sub_admin"),
+        or_(User.role.is_(None), User.role.notin_(TENANT_ADMIN_ROLES)),
     )
 
 
@@ -311,8 +384,11 @@ def scope_user_ids(admin: User | None):
     """
     if admin is None:
         return None
-    if admin.role == "sub_admin":
-        return select(User.id).where(User.assigned_admin_id == admin.id).scalar_subquery()
+    if is_tenant_admin(admin):
+        return select(User.id).where(
+            User.assigned_admin_id == tenant_of(admin),
+            or_(User.role.is_(None), User.role.notin_(TENANT_STAFF_ROLES)),
+        ).scalar_subquery()
     return platform_user_ids()
 
 
@@ -325,7 +401,7 @@ def platform_user_ids():
     """
     return select(User.id).where(
         User.assigned_admin_id.is_(None),
-        or_(User.role.is_(None), User.role != "sub_admin"),
+        or_(User.role.is_(None), User.role.notin_(TENANT_ADMIN_ROLES)),
     ).scalar_subquery()
 
 
@@ -355,8 +431,9 @@ async def assert_row_in_scope(
     id, a ticket id) rather than by user_id — the list is filtered, but the
     detail route would otherwise be reachable by guessing the id.
 
-    Both directions: a sub_admin reaches only their own clients' rows, and
-    platform staff reach only the platform's own clients' rows. A sub-broker's
+    Both directions: a sub_admin (and their staff) reach only their own
+    clients' rows, and platform staff reach only the platform's own clients'
+    rows. A sub-broker's
     clients are managed by that sub-broker alone; the platform has no hand in
     them (it oversees the broker from the Sub-brokers screen instead).
 
@@ -366,14 +443,14 @@ async def assert_row_in_scope(
     if admin is None:
         return
     if owner_user_id is None:
-        if admin.role == "sub_admin":
+        if is_tenant_admin(admin):
             raise HTTPException(status_code=404, detail="Not found")
         return
     owner = (
         await db.execute(select(User.assigned_admin_id).where(User.id == owner_user_id))
     ).scalar_one_or_none()
-    if admin.role == "sub_admin":
-        if owner != admin.id:
+    if is_tenant_admin(admin):
+        if owner != tenant_of(admin):
             raise HTTPException(status_code=404, detail="Not found")
     elif owner is not None:
         raise HTTPException(status_code=404, detail="Not found")
@@ -398,7 +475,7 @@ async def assert_user_in_scope(
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if admin.role != "sub_admin":
+    if not is_tenant_admin(admin):
         # Platform staff manage the platform's own clients only. A sub-broker's
         # client belongs to that sub-broker; the platform answers as if the
         # account did not exist.
@@ -406,7 +483,7 @@ async def assert_user_in_scope(
             raise HTTPException(status_code=404, detail="User not found")
         return target
 
-    if admin.role == "sub_admin":
+    if is_tenant_admin(admin):
         # A tenant operator manages clients, never other staff — including
         # themselves. Without this, a sub-admin assigned to their own row could
         # edit their own permissions or balance.
@@ -414,7 +491,7 @@ async def assert_user_in_scope(
             "employee", "manager", "support",
         ):
             raise HTTPException(status_code=404, detail="User not found")
-        if target.assigned_admin_id != admin.id:
+        if target.assigned_admin_id != tenant_of(admin):
             raise HTTPException(status_code=404, detail="User not found")
         return target
 
@@ -512,8 +589,17 @@ async def write_audit_log(
             return None
         return {k: (str(v) if isinstance(v, _D) else v) for k, v in d.items()}
 
+    actor = (await db.execute(
+        select(User.role, User.assigned_admin_id).where(User.id == admin_id)
+    )).first() if admin_id else None
+    tenant_id = None
+    if actor is not None:
+        role, assigned = actor
+        tenant_id = admin_id if role == "sub_admin" else (assigned if role in TENANT_STAFF_ROLES else None)
+
     log = AuditLog(
         admin_id=admin_id,
+        tenant_id=tenant_id,
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,

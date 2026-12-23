@@ -206,6 +206,10 @@ async def update_tenant_branding(
         sub_admin_id=sub_admin_id, brand_name=body.brand_name,
         support_email=body.support_email, support_whatsapp=body.support_whatsapp,
         brand_color=body.brand_color, admin_color=body.admin_color,
+        website_enabled=body.website_enabled, company_legal_name=body.company_legal_name,
+        company_address=body.company_address, website_headline=body.website_headline,
+        website_subheadline=body.website_subheadline, website_about=body.website_about,
+        website_template=body.website_template, website_reshuffle=body.website_reshuffle,
         admin=admin, ip_address=_ip(request), db=db,
     )
 

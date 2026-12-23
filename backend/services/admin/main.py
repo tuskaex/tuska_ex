@@ -23,6 +23,7 @@ from routes import (
     sub_admins,
     branding,
     indicators,
+    tenant_staff,
 )
 
 app_settings = get_settings()
@@ -95,7 +96,8 @@ async def _apply_startup_ddl():
             ))
             await conn.execute(text(
                 "ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN "
-                "('user','admin','super_admin','ib','sub_broker','master_trader','sub_admin'))"
+                "('user','admin','super_admin','ib','sub_broker','master_trader','sub_admin',"
+                "'tenant_staff'))"
             ))
             # employees.role is constrained too — a sub-admin needs a row in both.
             await conn.execute(text(
@@ -104,7 +106,7 @@ async def _apply_startup_ddl():
             await conn.execute(text(
                 "ALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN "
                 "('super_admin','trade_manager','support','finance','risk_manager',"
-                "'marketing','sub_admin'))"
+                "'marketing','sub_admin','tenant_staff'))"
             ))
             await conn.execute(text("""
                 ALTER TABLE users
@@ -192,6 +194,7 @@ app.include_router(business.router, prefix=prefix)
 app.include_router(social.router, prefix=prefix)
 app.include_router(analytics.router, prefix=prefix)
 app.include_router(bonus.router, prefix=prefix)
+app.include_router(tenant_staff.router, prefix=prefix)
 app.include_router(banners.router, prefix=prefix)
 app.include_router(indicators.router, prefix=prefix)
 app.include_router(support.router, prefix=prefix)

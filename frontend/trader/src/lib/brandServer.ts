@@ -17,6 +17,18 @@ export type PublicBranding = {
   brand_name: string | null;
   logo_url: string | null;
   brand_color?: string | null;
+  support_email?: string | null;
+  support_whatsapp?: string | null;
+  /** The sub-broker's public website (Admin → Sub-brokers → Website). */
+  website_enabled?: boolean;
+  company_legal_name?: string | null;
+  company_address?: string | null;
+  website_headline?: string | null;
+  website_subheadline?: string | null;
+  website_about?: string | null;
+  website_template?: string | null;
+  website_seed?: number | null;
+  public_code?: string | null;
 };
 
 const UPSTREAM_TIMEOUT_MS = 3000;

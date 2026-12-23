@@ -86,7 +86,7 @@ async def create_onchain_withdrawal(
             status_code=503,
             detail="Platform is under maintenance. Withdrawals are temporarily disabled.",
         )
-    if not await get_bool_setting("allow_withdrawals", True):
+    if not await get_bool_setting("allow_withdrawals", True, user_id=user_id):
         raise HTTPException(status_code=403, detail="Withdrawals are currently disabled")
 
     # Identity has to be proven before value leaves the platform. Imported

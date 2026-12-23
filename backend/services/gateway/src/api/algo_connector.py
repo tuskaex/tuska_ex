@@ -192,7 +192,9 @@ async def _open_trade(body: AlgoTradeRequest, symbol: str, account: TradingAccou
 
     tick = json.loads(tick_data)
     side = body.action.lower()
-    fill_price = Decimal(str(tick["ask"])) if side == "buy" else Decimal(str(tick["bid"]))
+    from packages.common.src import tenant_quotes
+    t_bid, t_ask = await tenant_quotes.client_quote(db, account.user_id, symbol, tick["bid"], tick["ask"])
+    fill_price = t_ask if side == "buy" else t_bid
     contract_size = instrument.contract_size or Decimal("100000")
     required_margin = lots * contract_size * fill_price / Decimal(str(account.leverage))
 
@@ -292,7 +294,9 @@ async def _close_trades(symbol: str, account: TradingAccount, key_row: AlgoApiKe
             continue
 
         sv = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
-        close_price = Decimal(str(tick["bid"])) if sv == "buy" else Decimal(str(tick["ask"]))
+        from packages.common.src import tenant_quotes
+        c_bid, c_ask = await tenant_quotes.client_quote(db, account.user_id, instrument.symbol, tick["bid"], tick["ask"])
+        close_price = c_bid if sv == "buy" else c_ask
         contract_size = instrument.contract_size or Decimal("100000")
 
         # A-book: a hedged position closes at PrimeXM first, at PrimeXM's

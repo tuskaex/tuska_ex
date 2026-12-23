@@ -211,7 +211,7 @@ async def bulk_change_book_type(
     crit = _user_scope(scope_admin)
     if crit is not None:
         stmt = stmt.where(crit)
-    if getattr(scope_admin, "role", None) == "sub_admin":
+    if getattr(scope_admin, "role", None) in ("sub_admin", "tenant_staff"):
         # Same rule as assert_user_in_scope: a tenant operator moves clients,
         # never staff — including a staff row that happens to carry their id.
         stmt = stmt.where(User.role == "user")
