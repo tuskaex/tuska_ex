@@ -15,6 +15,11 @@
 #                   → serves broker.com, www.broker.com, admin.broker.com
 #   subdomain mode  ./connect-tenant-domain.sh broker.com --app app
 #                   → serves app.broker.com only (apex left to the tenant)
+#   split mode      ./connect-tenant-domain.sh broker.com --app trade --site --admin admin
+#                   → broker.com + www (their website), trade.broker.com
+#                     (client area), admin.broker.com; for a broker with an app
+#                     subdomain AND the website switched on. The trader app
+#                     decides per host what each one shows.
 #
 # Removal:
 #   ./deploy/scripts/connect-tenant-domain.sh <domain> --remove
@@ -77,10 +82,11 @@ shift
 echo "$DOMAIN" | grep -qE '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
   || die "Not a bare domain: '$DOMAIN' (no https://, no www, no path)"
 
-APP_SUB=""; ADMIN_SUB=""; REMOVE=0; ISSUE_CERT=0; DRY_RUN=0
+APP_SUB=""; ADMIN_SUB=""; REMOVE=0; ISSUE_CERT=0; DRY_RUN=0; WITH_SITE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --app)    APP_SUB="${2:-}"; shift 2 ;;
+    --site)   WITH_SITE=1; shift ;;
     --admin)  ADMIN_SUB="${2:-}"; shift 2 ;;
     --remove) REMOVE=1; shift ;;
     --issue-cert) ISSUE_CERT=1; shift ;;
@@ -142,7 +148,9 @@ fi
 # Which hostnames this tenant answers on. Mirrors hostnames_for() in
 # branding_service.py — if these two ever disagree, DNS verifies green and the
 # site still 404s, which is a miserable thing to debug.
-if [ -n "$APP_SUB" ]; then
+if [ -n "$APP_SUB" ] && [ "$WITH_SITE" -eq 1 ]; then
+  TRADER_NAMES="${APP_SUB}.${DOMAIN} ${DOMAIN} www.${DOMAIN}"
+elif [ -n "$APP_SUB" ]; then
   TRADER_NAMES="${APP_SUB}.${DOMAIN}"
 else
   TRADER_NAMES="${DOMAIN} www.${DOMAIN}"
@@ -402,8 +410,8 @@ if [ "$ISSUE_CERT" -eq 1 ]; then
   }
   sudo mkdir -p /var/www/certbot
 
-  CERT_NAMES="-d ${DOMAIN} -d www.${DOMAIN}"
-  [ -n "$APP_SUB" ] && CERT_NAMES="-d ${APP_SUB}.${DOMAIN}"
+  CERT_NAMES=""
+  for n in $TRADER_NAMES; do CERT_NAMES="$CERT_NAMES -d $n"; done
   [ -n "$ADMIN_SUB" ] && CERT_NAMES="$CERT_NAMES -d ${ADMIN_SUB}.${DOMAIN}"
 
   # webroot, not --nginx: this file is generated, and the nginx plugin rewrites
@@ -413,7 +421,7 @@ if [ "$ISSUE_CERT" -eq 1 ]; then
     echo "✓ certificate issued — re-running to bind it"
     # Re-exec so the vhost is regenerated against the new cert paths. Without
     # --issue-cert, so this cannot loop.
-    exec sudo bash "$0" "$DOMAIN"       $([ -n "$APP_SUB" ] && echo "--app $APP_SUB")       $([ -n "$ADMIN_SUB" ] && echo "--admin $ADMIN_SUB")
+    exec sudo bash "$0" "$DOMAIN"       $([ -n "$APP_SUB" ] && echo "--app $APP_SUB")       $([ "$WITH_SITE" -eq 1 ] && echo "--site")       $([ -n "$ADMIN_SUB" ] && echo "--admin $ADMIN_SUB")
   else
     echo "✗ certbot failed — the site stays up on the origin certificate."
     echo "  Check that ${DOMAIN} resolves to this server and port 80 is open."

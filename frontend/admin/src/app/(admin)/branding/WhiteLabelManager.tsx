@@ -417,6 +417,7 @@ function EditBroker({
                 label="Domain"
                 value={domainInfo?.custom_domain ? `${domainInfo.custom_domain} (${domainInfo.status || 'not live'})` : 'Not connected'}
               />
+              {domainInfo?.site_url && <Detail label="Website URL" value={domainInfo.site_url} />}
               <Detail label="User panel URL" value={domainInfo?.app_url || '—'} />
               <Detail label="Admin panel URL" value={domainInfo?.admin_url || '—'} />
               <Detail label="Referral link" value={branding?.referral_link || '—'} mono />
@@ -508,13 +509,17 @@ function EditBroker({
                 <input value={domain} onChange={(e) => setDomain(e.target.value.trim().toLowerCase())} placeholder="broker.com" className={inputCls} />
               </Field>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="App subdomain (blank = site on the domain itself)">
-                  <input value={appSub} onChange={(e) => setAppSub(e.target.value.trim().toLowerCase())} placeholder="e.g. app" className={inputCls} />
+                <Field label="User panel subdomain (blank = on the domain itself)">
+                  <input value={appSub} onChange={(e) => setAppSub(e.target.value.trim().toLowerCase())} placeholder="e.g. trade" className={inputCls} />
                 </Field>
                 <Field label="Admin panel subdomain">
                   <input value={adminSub} onChange={(e) => setAdminSub(e.target.value.trim().toLowerCase())} placeholder="admin" className={inputCls} />
                 </Field>
               </div>
+              <p className="text-xxs text-text-tertiary -mt-1">
+                With a user panel subdomain (e.g. trade) and the broker&apos;s website switched on, the website
+                opens on the domain itself, sign-in and trading on trade.domain, and their admin panel on admin.domain.
+              </p>
               {domainInfo?.custom_domain && (
                 <div className="rounded-md border border-border-primary bg-bg-tertiary p-3 text-xxs text-text-secondary space-y-1">
                   <p className="flex items-center gap-1.5 text-text-primary font-medium">
@@ -523,6 +528,7 @@ function EditBroker({
                       {domainInfo.status || 'not live'}
                     </span>
                   </p>
+                  {domainInfo.site_url && <p>Website: {domainInfo.site_url}</p>}
                   {domainInfo.app_url && <p>User panel: {domainInfo.app_url}</p>}
                   {domainInfo.admin_url && <p>Admin panel: {domainInfo.admin_url}</p>}
                   {domainInfo.last_error ? (

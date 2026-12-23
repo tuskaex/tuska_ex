@@ -385,6 +385,8 @@ export interface SubAdminDomain {
   platform_ip: string;
   dns_records: { type: string; host: string; value: string }[];
   app_url: string | null;
+  /** The broker's website on the apex, when it is apart from the client area. */
+  site_url?: string | null;
   admin_url: string | null;
 }
 
@@ -473,6 +475,8 @@ export interface DomainState {
   platform_ip: string;
   dns_records: DnsRecord[];
   app_url: string | null;
+  /** The broker's website on the apex, when it is apart from the client area. */
+  site_url?: string | null;
   admin_url: string | null;
   /** Present on connect/verify responses only. */
   dns_check?: { platform_ip: string; all_matched: boolean; records: DnsLookup[] };

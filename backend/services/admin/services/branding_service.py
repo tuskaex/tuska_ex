@@ -360,6 +360,14 @@ async def tenant_public_payload(owner: User | None, db: AsyncSession) -> dict:
     # Their public code: the broker's website names its desktop-terminal
     # download after it, and the installer reads it back (desk_terminal).
     payload["public_code"] = (await ensure_public_code(owner, db)) if owner is not None else None
+    # Where sign-in and the client area live when the website has the apex to
+    # itself (app subdomain + website on): the trader app keeps the apex and
+    # www for the site and sends everything else here. None = one host does all.
+    payload["app_host"] = (
+        f"{owner.app_subdomain}.{owner.custom_domain}"
+        if owner is not None and owner.custom_domain and owner.app_subdomain
+        and owner.website_enabled else None
+    )
     if owner is not None and not payload["logo_url"]:
         platform = await find_platform_brand(db)
         if platform is not None and platform.logo_url:
@@ -489,6 +497,11 @@ async def update_branding(
         target.website_seed = await next_website_seed(db)
 
     await db.commit()
+    # With an app subdomain, the website switch decides whether the apex and
+    # www are served (tenant_hosts.hostnames_for): refresh CORS, cookie scope
+    # and host lookups now rather than up to a minute later.
+    if website_enabled is not None:
+        _tenant_hosts.invalidate()
     return to_profile(target)
 
 
@@ -686,7 +699,7 @@ def normalise_label(raw: str, *, for_admin_panel: bool = False) -> str | None:
 
 
 def hostnames_for(domain: str, app_subdomain: str | None,
-                  admin_subdomain: str | None) -> list[str]:
+                  admin_subdomain: str | None, website: bool = False) -> list[str]:
     """Every hostname we will answer on for this tenant.
 
     Delegates to packages.common so the set the CORS layer allows, the set the
@@ -694,7 +707,7 @@ def hostnames_for(domain: str, app_subdomain: str | None,
     one definition. When these drifted, the symptom was a tenant reporting that
     one of their hosts 403s while another works — with nothing in any log.
     """
-    return _tenant_hosts.hostnames_for(domain, app_subdomain, admin_subdomain)
+    return _tenant_hosts.hostnames_for(domain, app_subdomain, admin_subdomain, website)
 
 
 def _resolver():
@@ -723,10 +736,10 @@ def _lookup_a(host: str) -> dict:
 
 
 async def check_dns(domain: str, app_subdomain: str | None,
-                    admin_subdomain: str | None) -> dict:
+                    admin_subdomain: str | None, website: bool = False) -> dict:
     """Resolve every hostname this tenant needs and compare against our IP."""
     ip = (get_settings().PLATFORM_PUBLIC_IP or "").strip()
-    hosts = hostnames_for(domain, app_subdomain, admin_subdomain)
+    hosts = hostnames_for(domain, app_subdomain, admin_subdomain, website)
     # dnspython is blocking; four lookups at 5s each would stall the worker.
     results = await asyncio.gather(*(asyncio.to_thread(_lookup_a, h) for h in hosts))
     for r in results:
@@ -739,20 +752,25 @@ async def check_dns(domain: str, app_subdomain: str | None,
 
 
 def dns_instructions(domain: str, app_subdomain: str | None,
-                     admin_subdomain: str | None) -> list[dict]:
+                     admin_subdomain: str | None, website: bool = False) -> list[dict]:
     """The rows a tenant copies into their registrar."""
     ip = (get_settings().PLATFORM_PUBLIC_IP or "").strip()
     rows = ([{"type": "A", "host": app_subdomain, "value": ip}]
             if app_subdomain else
             [{"type": "A", "host": "@", "value": ip},
              {"type": "A", "host": "www", "value": ip}])
+    if app_subdomain and website:
+        # Their website on the apex, the client area on the subdomain.
+        rows += [{"type": "A", "host": "@", "value": ip},
+                 {"type": "A", "host": "www", "value": ip}]
     if admin_subdomain:
         rows.append({"type": "A", "host": admin_subdomain, "value": ip})
     return rows
 
 
 def domain_payload(owner: User) -> dict:
-    hosts = (hostnames_for(owner.custom_domain, owner.app_subdomain, owner.admin_subdomain)
+    website = bool(owner.website_enabled)
+    hosts = (hostnames_for(owner.custom_domain, owner.app_subdomain, owner.admin_subdomain, website)
              if owner.custom_domain else [])
     return {
         "custom_domain": owner.custom_domain,
@@ -766,9 +784,13 @@ def domain_payload(owner: User) -> dict:
         "served_hostnames": hosts,
         "platform_ip": (get_settings().PLATFORM_PUBLIC_IP or "").strip(),
         "dns_records": (dns_instructions(owner.custom_domain, owner.app_subdomain,
-                                         owner.admin_subdomain)
+                                         owner.admin_subdomain, website)
                         if owner.custom_domain else []),
         "app_url": (f"https://{hosts[0]}" if hosts else None),
+        # Set only when the website lives on the apex apart from the client
+        # area (app subdomain + website on).
+        "site_url": (f"https://{owner.custom_domain}"
+                     if owner.custom_domain and owner.app_subdomain and website else None),
         "admin_url": (f"https://{owner.admin_subdomain}.{owner.custom_domain}"
                       if owner.admin_subdomain and owner.custom_domain else None),
     }
@@ -839,7 +861,7 @@ async def connect_domain(
     await db.commit()
 
     out = domain_payload(admin)
-    out["dns_check"] = await check_dns(d, app_label, admin_label)
+    out["dns_check"] = await check_dns(d, app_label, admin_label, bool(admin.website_enabled))
     return out
 
 
@@ -858,7 +880,8 @@ async def verify_domain(*, admin: User, db: AsyncSession) -> dict:
         raise HTTPException(status_code=400, detail="No domain connected.")
 
     was_live = admin.custom_domain_status == STATUS_READY
-    result = await check_dns(admin.custom_domain, admin.app_subdomain, admin.admin_subdomain)
+    result = await check_dns(admin.custom_domain, admin.app_subdomain, admin.admin_subdomain,
+                             bool(admin.website_enabled))
     if result["all_matched"]:
         # READY is further along than DNS_VERIFIED; a passing re-check is no
         # reason to walk a live domain backwards.
@@ -974,7 +997,8 @@ async def find_by_domain(host: str, db: AsyncSession) -> User | None:
         )
     )).scalars().all()
     for row in rows:
-        if h in hostnames_for(row.custom_domain, row.app_subdomain, row.admin_subdomain):
+        if h in hostnames_for(row.custom_domain, row.app_subdomain, row.admin_subdomain,
+                              bool(row.website_enabled)):
             return row
     return None
 

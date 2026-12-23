@@ -65,24 +65,31 @@ reaches_us() {
   [ "$got" = "$token" ]
 }
 
-ROWS=$($PG -c "SELECT custom_domain, coalesce(app_subdomain,''), coalesce(admin_subdomain,'')
+ROWS=$($PG -c "SELECT custom_domain, coalesce(app_subdomain,''), coalesce(admin_subdomain,''),
+                      CASE WHEN website_enabled THEN 'site' ELSE '' END
                FROM users
                WHERE custom_domain IS NOT NULL AND status='active'
                  AND role IN ('sub_admin','super_admin')" 2>/dev/null) || { log "database unreachable"; exit 0; }
 
 WANTED=""
-while IFS='|' read -r DOMAIN APP ADMIN; do
+while IFS='|' read -r DOMAIN APP ADMIN WEBSITE; do
   [ -n "$DOMAIN" ] || continue
   echo "$DOMAIN" | grep -qE '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' || continue
   WANTED="$WANTED $DOMAIN"
 
+  # Split mode: an app subdomain plus the website switched on puts the website
+  # on the apex and www and the client area on the subdomain
+  # (tenant_hosts.hostnames_for); the vhost then serves all of them.
+  SITE=""; [ -n "$APP" ] && [ "$WEBSITE" = "site" ] && SITE=1
   ARGS=("$DOMAIN")
   [ -n "$APP" ] && ARGS+=(--app "$APP")
+  [ -n "$SITE" ] && ARGS+=(--site)
   [ -n "$ADMIN" ] && ARGS+=(--admin "$ADMIN")
   if [ -n "$APP" ]; then NAMES=("$APP.$DOMAIN"); else NAMES=("$DOMAIN" "www.$DOMAIN"); fi
+  [ -n "$SITE" ] && NAMES+=("$DOMAIN" "www.$DOMAIN")
   [ -n "$ADMIN" ] && NAMES+=("$ADMIN.$DOMAIN")
 
-  SIG="${APP}|${ADMIN}"
+  SIG="${APP}|${ADMIN}|${SITE}"
   STATE="$STATE_DIR/$DOMAIN"
   OLD_SIG=$(sed -n 's/^sig=//p' "$STATE" 2>/dev/null)
   CERT_NAMES=$(sed -n 's/^certnames=//p' "$STATE" 2>/dev/null)
