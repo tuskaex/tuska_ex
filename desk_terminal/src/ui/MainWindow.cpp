@@ -70,7 +70,7 @@ static const char* MASK = "••••••";
 
 MainWindow::MainWindow(const Config& cfg, QWidget* parent)
     : QMainWindow(parent), m_cfg(cfg) {
-    setWindowTitle(tr("Vxness Terminal"));
+    setWindowTitle(tr("TuskaEx Terminal"));
     setMinimumSize(980, 600);
     resize(1360, 840);
 

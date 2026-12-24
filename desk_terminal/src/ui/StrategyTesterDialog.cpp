@@ -27,7 +27,7 @@ namespace {
 
 QString scriptsDir() {
     QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (dir.isEmpty()) dir = QDir::homePath() + "/.vxness-terminal";
+    if (dir.isEmpty()) dir = QDir::homePath() + "/.tuskaex-terminal";
     return dir + "/scripts";
 }
 
