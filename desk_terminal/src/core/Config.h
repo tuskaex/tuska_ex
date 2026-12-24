@@ -92,6 +92,10 @@ public:
     QStringList watchHiddenSymbols;
     // Grid lines in the Market Watch table, also from that menu.
     bool        watchGrid = true;
+    // MT4's Auto Arrange and Sets, from the same menu. A set is
+    // "name=SYM1,SYM2,…".
+    bool        watchAutoArrange = true;
+    QStringList watchSets;
 
     // View > Market Watch. The panel can be closed outright, MT5-style, which
     // hands its whole column to the charts. On by default — it is the first

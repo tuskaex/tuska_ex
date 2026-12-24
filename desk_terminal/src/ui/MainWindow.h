@@ -3,12 +3,16 @@
 #include <QHash>
 #include <QIcon>
 #include <QVector>
+#include <QPointer>
 #include "core/Config.h"
 #include "core/Models.h"
 
 class ApiClient;
 class PriceStream;
 class WatchlistWidget;
+class TickChartWindow;
+class DepthOfMarketWindow;
+class PopupPricesWindow;
 class ChartArea;
 class OrderTicket;
 class AccountPanel;
@@ -68,6 +72,11 @@ private slots:
     void openAccountSignup();
     // ── View ──
     void openSymbolsBrowser();   // View > Symbols
+    // Market Watch's MT4 row tools: Tick Chart (Space), Depth Of Market
+    // (Alt+B), Popup Prices (F10).
+    void openTickChart(const QString& symbol);
+    void openDepthOfMarket(const QString& symbol);
+    void openPopupPrices(const QString& symbol);
     void openNavigation();       // View > Navigation
     // View > Reports, opened on one of ReportsDialog::Tab. Typed as int so the
     // header does not have to pull the dialog in.
@@ -237,6 +246,10 @@ private:
     // Last tick per symbol, so the pending-order dialog can seed its price
     // and state the rule without waiting for a fresh quote.
     QHash<QString, Quote> m_lastQuotes;
+    // One tick chart / depth window per instrument; one popup-prices window.
+    QHash<QString, QPointer<TickChartWindow>>     m_tickCharts;
+    QHash<QString, QPointer<DepthOfMarketWindow>> m_depthWindows;
+    QPointer<PopupPricesWindow>                   m_popupPrices;
     QString     m_currentSymbol;
     AccountInfo m_lastAccount;          // re-rendered when privacy/theme flips
     bool        m_streamLive = false;
