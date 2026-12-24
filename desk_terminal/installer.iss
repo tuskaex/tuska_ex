@@ -21,14 +21,14 @@ AppName={#MyApp}
 ; website's download button already links to
 ; (frontend/trader/src/landing/marketing/Navbar.tsx). Bump both together, and
 ; the site's href with them, or the link 404s.
-AppVersion=2.7
+AppVersion=2.8
 AppPublisher=Vxness
 DefaultDirName={autopf}\Vxness Terminal
 DefaultGroupName=Vxness Terminal
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\{#MyExe}
 OutputDir={#SourcePath}dist
-OutputBaseFilename=VxnessTerminal-Setup-2.7
+OutputBaseFilename=VxnessTerminal-Setup-2.8
 SetupIconFile={#SourcePath}resources\vxness.ico
 Compression=lzma2/max
 SolidCompression=yes

@@ -14,6 +14,8 @@
 #include <QTimer>
 #include <QTime>
 #include <QDateTime>
+#include <QDate>
+#include <QTimeZone>
 #include <QFont>
 #include <QColor>
 #include <QKeySequence>
@@ -67,6 +69,30 @@ QString WatchlistWidget::marketGroup(const QString& category) {
     return "Other";
 }
 
+// Trading-server time, the clock MT4 / MT5 show in Market Watch: New York
+// + 7 h ("New York close"), i.e. UTC+2 in winter and UTC+3 while the US is on
+// daylight saving time. The panel used the PC's local clock, so an Indian
+// desk read 11:43 where the LP's MT4 read 08:13 for the same tick.
+// The US rule is written out (2nd Sunday of March 07:00 UTC to 1st Sunday of
+// November 06:00 UTC) so it does not depend on the PC's time-zone database.
+static QDateTime serverTime(const QDateTime& when) {
+    const QDateTime utc = when.toUTC();
+    const int y = utc.date().year();
+    auto nthSunday = [](int year, int month, int n) {
+        QDate d(year, month, 1);
+        d = d.addDays((7 - d.dayOfWeek()) % 7);   // Qt: Monday = 1 … Sunday = 7
+        return d.addDays(7 * (n - 1));
+    };
+    const QDateTime dstStart(nthSunday(y, 3, 2), QTime(7, 0), QTimeZone::UTC);
+    const QDateTime dstEnd(nthSunday(y, 11, 1), QTime(6, 0), QTimeZone::UTC);
+    const int hours = (utc >= dstStart && utc < dstEnd) ? 3 : 2;
+    return utc.addSecs(hours * 3600);
+}
+
+static QString serverClock() {
+    return serverTime(QDateTime::currentDateTimeUtc()).time().toString("HH:mm:ss");
+}
+
 WatchlistWidget::WatchlistWidget(QWidget* parent) : QWidget(parent) {
     // "Market Watch: 16:22:00" — the clock is part of MT5's panel title and is
     // the quickest confirmation that the terminal is still ticking.
@@ -74,10 +100,10 @@ WatchlistWidget::WatchlistWidget(QWidget* parent) : QWidget(parent) {
     m_clock = new QTimer(this);
     m_clock->setInterval(1000);
     connect(m_clock, &QTimer::timeout, this, [this]() {
-        m_title->setText(tr("Market Watch: %1").arg(QTime::currentTime().toString("HH:mm:ss")));
+        m_title->setText(tr("Market Watch: %1").arg(serverClock()));
     });
     m_clock->start();
-    m_title->setText(tr("Market Watch: %1").arg(QTime::currentTime().toString("HH:mm:ss")));
+    m_title->setText(tr("Market Watch: %1").arg(serverClock()));
 
     m_search = new QLineEdit;
     m_search->setPlaceholderText(tr("Search…"));
@@ -660,6 +686,9 @@ void WatchlistWidget::setDailyRange(const QString& symbol, double high, double l
     auto it = m_rows.find(symbol);
     if (it == m_rows.end() || it->row < 0) return;
     Row& row = it.value();
+    // The server's own day values (bid) win over this seed folded from the
+    // hourly MID bars.
+    if (row.serverDay) return;
     if (!(high > 0.0) || !(low > 0.0)) return;
 
     // Within one day, merge rather than overwrite: ticks taken since the
@@ -743,7 +772,6 @@ void WatchlistWidget::updateQuote(const Quote& q) {
         ask->setText(QString::number(q.ask, 'f', row.digits));
         ask->setForeground(dirColor);
     }
-    refreshChange(row);
 
     // Spread in points, the unit MT5 shows it in: one point is the last
     // quoted digit, so 1.12072 / 1.12079 is 7. Scaling by 10^(digits-1) gave
@@ -754,23 +782,36 @@ void WatchlistWidget::updateQuote(const Quote& q) {
         sp->setText(QString::number(qRound(points)));
     }
 
-    // Day's range, tracked at BID so it agrees with the Bid column beside it.
-    if (q.bid > 0.0) {
+    // Day's range at BID, so it agrees with the Bid column beside it.
+    if (q.dayHigh > 0.0 && q.dayLow > 0.0) {
+        // The server's day: the bid range since 17:00 New York, the same day
+        // and the same price side as the LP's MT4. The seed folded from the
+        // hourly bars is MID, half a spread off the LP's figures.
+        row.serverDay = true;
+        row.high = q.dayHigh;
+        row.low  = q.dayLow;
+        row.hasRange = true;
+        if (q.dayOpen > 0.0) { row.dayOpen = q.dayOpen; row.hasOpen = true; }
+    } else if (!row.serverDay && q.bid > 0.0) {
         if (!row.hasRange) { row.high = row.low = q.bid; row.hasRange = true; }
         else { row.high = qMax(row.high, q.bid); row.low = qMin(row.low, q.bid); }
+    }
+    if (row.hasRange) {
         if (auto* h = m_table->item(row.row, 5))
             h->setText(QString::number(row.high, 'f', row.digits));
         if (auto* l = m_table->item(row.row, 6))
             l->setText(QString::number(row.low,  'f', row.digits));
     }
+    // After the day values: a new day's open must be what this tick's Change
+    // is measured from.
+    refreshChange(row);
 
-    // Tick time, in the same local clock as the panel's own header — a feed
-    // timestamp shown in UTC next to a local-time title reads as a stopped
-    // clock for anyone not on UTC. An unparseable timestamp falls back to
-    // arrival time rather than blanking a column that says "is this live?".
+    // Tick time in server time, the same clock as the panel's header and as
+    // MT4's Time column. An unparseable timestamp falls back to arrival time
+    // rather than blanking a column that says "is this live?".
     if (auto* tm = m_table->item(row.row, 7)) {
-        const QDateTime stamp = q.timestamp.isValid() ? q.timestamp.toLocalTime()
-                                                      : QDateTime::currentDateTime();
-        tm->setText(stamp.time().toString("HH:mm:ss"));
+        const QDateTime stamp = q.timestamp.isValid() ? q.timestamp
+                                                      : QDateTime::currentDateTimeUtc();
+        tm->setText(serverTime(stamp).time().toString("HH:mm:ss"));
     }
 }

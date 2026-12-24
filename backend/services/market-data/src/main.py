@@ -24,6 +24,7 @@ from .infoway_feed import InfowayFeed
 from .corecen_lp_feed import CorecenLPFeed
 from .primexm_feed import PrimeXMFeed, parse_aliases
 from .bar_aggregator import BarAggregator
+from .day_stats import DayStats
 from .seed_bars import seed as seed_bars
 from .spread_cache import StreamSpreadCache, RELOAD_INTERVAL_SEC
 from .store import OHLCStore, TickStore
@@ -97,6 +98,8 @@ class MarketDataService:
         self.store = TickStore()
         self.ohlc_store = OHLCStore()
         self.spread_cache = StreamSpreadCache()
+        # Day open/high/low of the bid on the MT4 server day, sent with every tick.
+        self.day_stats = DayStats()
         self.running = True
         self._last_mid: dict[str, float] = {}
         # Native (pre-widen) bid/ask of the last tick per symbol. Used by the
@@ -157,6 +160,8 @@ class MarketDataService:
         await self.spread_cache.reload_if_stale(force=True)
         await self._seed_last_mid_from_redis()
         await self._seed_open_bars_from_ticks()
+        loaded = await self.day_stats.load()
+        logger.info("Day stats: %d loaded from Redis", loaded)
 
         tasks = [
             asyncio.create_task(self.feed.start()),
@@ -164,6 +169,8 @@ class MarketDataService:
             asyncio.create_task(self._spread_reload_loop()),
             asyncio.create_task(self._spread_config_subscriber()),
             asyncio.create_task(self._stale_quote_refresher()),
+            asyncio.create_task(self._day_stats_flush_loop()),
+            asyncio.create_task(self._day_stats_from_ticks()),
             asyncio.create_task(self.aggregator.run_aggregation_loop()),
             asyncio.create_task(self._auto_seed_bars()),
         ]
@@ -266,6 +273,23 @@ class MarketDataService:
         except Exception as exc:
             logger.warning("Seed last_mid from Redis failed: %s", exc)
 
+    async def _day_stats_from_ticks(self) -> None:
+        """Complete today's stats from the stored ticks, once, in the
+        background (a sub-second query) so prices start flowing immediately."""
+        from packages.common.src.database import TimescaleSessionLocal
+        try:
+            n = await self.day_stats.merge_from_ticks(TimescaleSessionLocal, time.time())
+            logger.info("Day stats: completed from stored ticks for %d symbols", n)
+        except Exception as exc:
+            logger.warning("Day stats from stored ticks failed: %s", exc)
+
+    async def _day_stats_flush_loop(self) -> None:
+        """Persist the day stats once a second (one HSET for every symbol
+        that changed), so a restart resumes the day instead of reopening it."""
+        while self.running:
+            await asyncio.sleep(1.0)
+            await self.day_stats.flush()
+
     async def _stale_quote_refresher(self) -> None:
         while self.running:
             await asyncio.sleep(STALE_REFRESH_INTERVAL_SEC)
@@ -284,7 +308,8 @@ class MarketDataService:
                     # stale=True: this is a refresher republish (no real feed
                     # tick for >STALE_TICK_AFTER_SEC), so SL/TP / stop-out /
                     # liquidation consumers skip it and never phantom-close.
-                    await publish_price(symbol, bid, ask, ts, stale=True)
+                    await publish_price(symbol, bid, ask, ts, stale=True,
+                                        day=self.day_stats.get(symbol))
                 except Exception as exc:
                     logger.debug("Stale quote refresh failed for %s: %s", symbol, exc)
 
@@ -362,7 +387,8 @@ class MarketDataService:
             # 3. Spread engine: symmetric admin spread around the (de-spiked) mid.
             bid, ask = self.spread_cache.widen(symbol, bid, ask)
 
-            await publish_price(symbol, bid, ask, ts)
+            day = self.day_stats.update(symbol, bid, time.time())
+            await publish_price(symbol, bid, ask, ts, day=day)
 
             await self.store.insert_tick(symbol, bid, ask, ts)
 
@@ -383,12 +409,17 @@ class MarketDataService:
         # dict (new bar period rollover) while we're awaiting publish.
         # Without this, `RuntimeError: dictionary keys changed during
         # iteration` crashes the tick processor on every bar boundary.
+        # One round trip for all timeframes instead of one per timeframe: this
+        # runs on every quote, and seven sequential publishes per quote were
+        # most of the processor's time at ~230 quotes/s.
+        pipe = redis_client.pipeline(transaction=False)
+        queued = 0
         for tf_name, bar in list(sym_bars.items()):
             bar_start = sym_starts.get(tf_name)
             if bar_start is None:
                 continue
             try:
-                await redis_client.publish(
+                pipe.publish(
                     BARS_UPDATES_CHANNEL,
                     json.dumps({
                         "symbol": symbol,
@@ -403,11 +434,18 @@ class MarketDataService:
                         "closed": False,
                     }),
                 )
+                queued += 1
             except Exception as exc:
-                # Pub/sub is best-effort — don't break the tick processor
-                # if Redis briefly hiccups. The aggregation loop republishes
-                # within 1s anyway.
-                logger.debug("publish current bar %s %s failed: %s", symbol, tf_name, exc)
+                logger.debug("queue current bar %s %s failed: %s", symbol, tf_name, exc)
+        if not queued:
+            return
+        try:
+            await pipe.execute()
+        except Exception as exc:
+            # Pub/sub is best-effort — don't break the tick processor
+            # if Redis briefly hiccups. The aggregation loop republishes
+            # within 1s anyway.
+            logger.debug("publish current bars %s failed: %s", symbol, exc)
 
     async def _binance_crypto_feed(self) -> None:
         """Live crypto ticks from Binance, run ALONGSIDE the Infoway feed.
@@ -470,7 +508,8 @@ class MarketDataService:
                         self._last_live_mono[symbol] = now_mono
                         self._binance_live_mono[symbol] = now_mono
                         bid, ask = self.spread_cache.widen(symbol, bid0, ask0)
-                        await publish_price(symbol, bid, ask, ts)
+                        day = self.day_stats.update(symbol, bid, time.time())
+                        await publish_price(symbol, bid, ask, ts, day=day)
                         await self.store.insert_tick(symbol, bid, ask, ts)
                         self.aggregator.update(symbol, bid, ask, ts)
                         await self._publish_current_bars(symbol)

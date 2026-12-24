@@ -46,9 +46,10 @@ async def publish_price(
     timestamp: str,
     stale: bool = False,
     spread_mult: float = 1.0,
+    day: tuple | None = None,
 ):
     import json
-    data = json.dumps({
+    payload = {
         "symbol": symbol,
         "bid": bid,
         "ask": ask,
@@ -69,21 +70,33 @@ async def publish_price(
         # SL/TP / stop-out / liquidation MUST NOT act on a stale quote —
         # a dead feed must never trigger phantom closes.
         "stale": bool(stale),
-    })
+    }
+    # MT4-style day statistics of the BID — (open, high, low) on the server
+    # day that starts 17:00 New York (see market-data day_stats.py). Optional,
+    # so readers that do not know them are unaffected.
+    if day:
+        payload["day_open"], payload["day_high"], payload["day_low"] = day
+    data = json.dumps(payload)
     # 120 s TTL: if market-data dies, stale prices clear themselves
     # within 2 min instead of persisting forever. Live feed refreshes
     # the key on every tick (sub-second cadence), so the TTL never
     # actually expires during healthy operation — it's a crash safety
     # net, not a cache window.
-    await redis_client.set(PriceChannel.tick_key(symbol), data, ex=120)
+    #
+    # All four writes go in ONE round trip (pipeline, no MULTI): this runs for
+    # every quote of every symbol, and four sequential awaits per quote were
+    # part of why market-data fell ~56 s behind the LP.
+    pipe = redis_client.pipeline(transaction=False)
+    pipe.set(PriceChannel.tick_key(symbol), data, ex=120)
     # Durable last-known price (NO TTL). The tick: key self-expires in 120 s so
     # a dead feed doesn't masquerade as "live"; but for instruments whose market
     # is closed (forex / indices / metals over the weekend) we still want to SHOW
     # the last price instead of "-". Readers fall back to this key when the live
     # tick: has expired. Also survives market-data restarts / long closures.
-    await redis_client.set(PriceChannel.last_price_key(symbol), data)
-    await redis_client.publish(PriceChannel.price_channel(symbol), data)
-    await redis_client.publish(PriceChannel.PRICE_CHANNEL, data)
+    pipe.set(PriceChannel.last_price_key(symbol), data)
+    pipe.publish(PriceChannel.price_channel(symbol), data)
+    pipe.publish(PriceChannel.PRICE_CHANNEL, data)
+    await pipe.execute()
 
 
 def is_tick_stale(tick: dict, max_age_s: float = 60.0) -> bool:
