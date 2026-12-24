@@ -21,7 +21,7 @@
 
 static QString storePath() {
     QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (dir.isEmpty()) dir = QDir::homePath() + "/.vxness-terminal";
+    if (dir.isEmpty()) dir = QDir::homePath() + "/.tuskaex-terminal";
     QDir().mkpath(dir);
     return dir + "/profiles.json";
 }

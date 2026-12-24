@@ -19,7 +19,7 @@
     <key>CFBundleIdentifier</key>
     <string>@TX_BUNDLE_ID@</string>
     <key>CFBundleIconFile</key>
-    <string>vxness.icns</string>
+    <string>tuskaex.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -47,6 +47,6 @@
     <false/>
 
     <key>NSHumanReadableCopyright</key>
-    <string>© Vxness</string>
+    <string>© TuskaEx</string>
 </dict>
 </plist>
