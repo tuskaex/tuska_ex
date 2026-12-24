@@ -8,6 +8,7 @@ class QPushButton;
 class QLabel;
 class QTableWidget;
 class QTimer;
+class QMenu;
 
 // MetaTrader-style Market Watch: a dense table of
 // Symbol | Bid | Ask | Spread | High | Low | Time, with a live clock in its
@@ -48,6 +49,15 @@ public:
     QStringList hiddenSymbols() const { return m_hiddenSymbols; }
     void setGridVisible(bool on);
     bool gridVisible() const { return m_grid; }
+    // MT4's "Auto Arrange": while on, the columns are sized to their contents
+    // whenever the column set changes. Off leaves the trader's own widths.
+    void setAutoArrange(bool on);
+    bool autoArrange() const { return m_autoArrange; }
+    // MT4's "Sets": named lists of the symbols Market Watch shows, stored as
+    // "name=SYM1,SYM2,…". The window owns the Config, so they are handed in
+    // and changes handed back, like favourites.
+    void setSets(const QStringList& sets);
+    QStringList sets() const { return m_sets; }
 
     // Row colours, as "SYMBOL=name" entries. Colours are stored by NAME rather
     // than as a hex value so the same tag can be tinted differently for the
@@ -87,6 +97,14 @@ signals:
     void gridChanged(bool on);
     // A row colour was set or cleared.
     void symbolColoursChanged(const QStringList& pairs);
+    // The rest of MT4's row menu: Tick Chart (Space), Depth Of Market (Alt+B),
+    // Popup Prices (F10) and Symbols (Ctrl+U). The windows are the host's.
+    void tickChartRequested(const QString& symbol);
+    void depthRequested(const QString& symbol);
+    void popupPricesRequested(const QString& symbol);
+    void symbolsRequested();
+    void autoArrangeChanged(bool on);
+    void setsChanged(const QStringList& sets);
 
 private:
     struct Row {
@@ -134,6 +152,13 @@ private:
     void showAllSymbols();
     // Sizes every column to the widest thing in it — MT5's "Auto Arrange".
     void autoArrangeColumns();
+    // Sets: show exactly a saved set's symbols, save the current list as a
+    // set, remove one.
+    void applySet(const QString& name);
+    void saveSetAs();
+    void removeSet(const QString& name);
+    // The Sets ▸ submenu, filled into `menu`.
+    void fillSetsMenu(QMenu* menu);
     void setSymbolColour(const QString& symbol, const QString& colourName);
     // Paints one row from its colour tag, or clears it back to the table's own
     // alternating background.
@@ -163,6 +188,8 @@ private:
     bool                 m_favOnly = false;   // the filter is showing only those
     QStringList          m_hiddenSymbols;     // instruments switched off
     bool                 m_grid = true;
+    bool                 m_autoArrange = true;
+    QStringList          m_sets;              // "name=SYM1,SYM2,…"
     QHash<QString, QString> m_colours;   // symbol -> colour name
     QHash<QString, Row>  m_rows;
     bool                 m_selecting = false;   // guards programmatic selection

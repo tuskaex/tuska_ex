@@ -19,6 +19,8 @@
 #include <QFont>
 #include <QColor>
 #include <QKeySequence>
+#include <QShortcut>
+#include <QInputDialog>
 #include <QPixmap>
 #include <QIcon>
 #include <QHash>
@@ -27,6 +29,7 @@
 #include <QPen>
 #include <QVariant>
 #include <cmath>
+#include <functional>
 
 // MT5 marks direction with a small arrow beside the symbol.
 static const char* ARROW_UP   = "\xE2\x96\xB2";   // ▲
@@ -185,6 +188,25 @@ WatchlistWidget::WatchlistWidget(QWidget* parent) : QWidget(parent) {
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_table, &QTableWidget::customContextMenuRequested,
             this, &WatchlistWidget::openRowMenu);
+    // The keys MT4 prints beside those entries. A shortcut shown on a menu
+    // item only works while the menu is open, so each is bound here too.
+    // Space and Delete act on the list only (they must not fire while the
+    // trader types in the search box or the order window); Alt+B and F10 work
+    // anywhere in the window, on the instrument selected here.
+    auto bind = [this](const QKeySequence& key, QWidget* scope, Qt::ShortcutContext ctx,
+                       std::function<void()> fn) {
+        auto* sc = new QShortcut(key, scope);
+        sc->setContext(ctx);
+        connect(sc, &QShortcut::activated, this, fn);
+    };
+    bind(QKeySequence(Qt::Key_Space), m_table, Qt::WidgetWithChildrenShortcut,
+         [this]() { if (!m_selected.isEmpty()) emit tickChartRequested(m_selected); });
+    bind(QKeySequence(Qt::Key_Delete), m_table, Qt::WidgetWithChildrenShortcut,
+         [this]() { hideSymbol(m_selected); });
+    bind(QKeySequence(QStringLiteral("Alt+B")), this, Qt::WindowShortcut,
+         [this]() { if (!m_selected.isEmpty()) emit depthRequested(m_selected); });
+    bind(QKeySequence(Qt::Key_F10), this, Qt::WindowShortcut,
+         [this]() { if (!m_selected.isEmpty()) emit popupPricesRequested(m_selected); });
 
     auto* lay = new QVBoxLayout(this);
     lay->setContentsMargins(0, 0, 0, 0);
@@ -352,6 +374,78 @@ void WatchlistWidget::autoArrangeColumns() {
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
 }
 
+void WatchlistWidget::setAutoArrange(bool on) {
+    m_autoArrange = on;
+}
+
+// ── sets (MT4's Sets ▸) ────────────────────────────────────────────────────
+
+void WatchlistWidget::setSets(const QStringList& sets) {
+    m_sets.clear();
+    for (const QString& e : sets)
+        if (e.contains(QLatin1Char('=')) && !e.section(QLatin1Char('='), 0, 0).trimmed().isEmpty())
+            m_sets << e;
+}
+
+void WatchlistWidget::fillSetsMenu(QMenu* menu) {
+    // Saved sets first, as MT4 lists them, then Save As and Remove.
+    for (const QString& e : m_sets) {
+        const QString name = e.section(QLatin1Char('='), 0, 0);
+        const int count = e.section(QLatin1Char('='), 1).split(QLatin1Char(','), Qt::SkipEmptyParts).size();
+        connect(menu->addAction(QStringLiteral("%1   (%2)").arg(name).arg(count)), &QAction::triggered,
+                this, [this, name]() { applySet(name); });
+    }
+    if (!m_sets.isEmpty()) menu->addSeparator();
+    connect(menu->addAction(tr("Save as…")), &QAction::triggered, this, [this]() { saveSetAs(); });
+    QMenu* remove = menu->addMenu(tr("Remove"));
+    remove->setStyleSheet(menu->styleSheet());
+    remove->setEnabled(!m_sets.isEmpty());
+    for (const QString& e : m_sets) {
+        const QString name = e.section(QLatin1Char('='), 0, 0);
+        connect(remove->addAction(name), &QAction::triggered, this, [this, name]() { removeSet(name); });
+    }
+}
+
+void WatchlistWidget::applySet(const QString& name) {
+    QStringList members;
+    for (const QString& e : m_sets)
+        if (e.section(QLatin1Char('='), 0, 0) == name)
+            members = e.section(QLatin1Char('='), 1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+    if (members.isEmpty()) return;
+    // Everything outside the set is hidden, exactly as MT4 swaps the list. The
+    // market filter goes back to All so the whole set is on show.
+    m_hiddenSymbols.clear();
+    for (const SymbolSpec& s : m_all)
+        if (!members.contains(s.symbol)) m_hiddenSymbols << s.symbol;
+    m_favOnly = false;
+    m_activeGroup.clear();
+    m_marketBtn->setText(tr("All") + "  ▾");
+    applyFilter();
+    emit hiddenSymbolsChanged(m_hiddenSymbols);
+}
+
+void WatchlistWidget::saveSetAs() {
+    bool ok = false;
+    QString name = QInputDialog::getText(this, tr("Save Set"),
+                                         tr("Name for the symbols now in Market Watch:"),
+                                         QLineEdit::Normal, QString(), &ok).trimmed();
+    if (!ok || name.isEmpty()) return;
+    name.replace(QLatin1Char('='), QLatin1Char('-'));
+    QStringList members;
+    for (const SymbolSpec& s : m_all)
+        if (!m_hiddenSymbols.contains(s.symbol)) members << s.symbol;
+    for (int i = m_sets.size() - 1; i >= 0; --i)
+        if (m_sets.at(i).section(QLatin1Char('='), 0, 0) == name) m_sets.removeAt(i);
+    m_sets << name + QLatin1Char('=') + members.join(QLatin1Char(','));
+    emit setsChanged(m_sets);
+}
+
+void WatchlistWidget::removeSet(const QString& name) {
+    for (int i = m_sets.size() - 1; i >= 0; --i)
+        if (m_sets.at(i).section(QLatin1Char('='), 0, 0) == name) m_sets.removeAt(i);
+    emit setsChanged(m_sets);
+}
+
 // ── row colours ────────────────────────────────────────────────────────────
 
 QColor WatchlistWidget::tintFor(const QString& colourName) {
@@ -461,10 +555,11 @@ void WatchlistWidget::openRowMenu(const QPoint& pos) {
         "QMenu::separator{height:1px; background:%2; margin:3px 0;}")
         .arg(c.menuBg, c.menuBorder, c.text, c.menuSel, c.textStrong));
 
-    // Laid out the way MetaTrader lays this menu out, because that is the order
-    // a trader's hand already knows. Entries with nothing behind them on this
-    // platform — Tick Chart, Depth of Market, Sets, Popup Prices — are left out
-    // rather than added as items that open nothing.
+    // Laid out entry for entry the way MetaTrader 4 lays this menu out, keys
+    // included, because that is the order a trader's hand already knows.
+    // Icons only where MT4 has them; the column entries carry a plain tick.
+    // Two of this terminal's own entries (Favourites, Colour) follow Sets, and
+    // Change follows Time, without moving any MT4 entry.
 
     // ── act on this instrument ──
     QAction* order = MenuIcons::set(menu.addAction(tr("New Order")), &Icons::plusBox);
@@ -474,31 +569,41 @@ void WatchlistWidget::openRowMenu(const QPoint& pos) {
     connect(MenuIcons::set(menu.addAction(tr("Chart Window")), &Icons::candles), &QAction::triggered,
             this, [this, sym]() { emit symbolActivated(sym); });
 
-    connect(MenuIcons::set(menu.addAction(tr("Specification…")), &Icons::info), &QAction::triggered,
+    QAction* tick = MenuIcons::set(menu.addAction(tr("Tick Chart")), &Icons::activity);
+    tick->setShortcut(QKeySequence(Qt::Key_Space));
+    connect(tick, &QAction::triggered, this, [this, sym]() { emit tickChartRequested(sym); });
+
+    QAction* dom = MenuIcons::set(menu.addAction(tr("Depth Of Market")), &Icons::layers);
+    dom->setShortcut(QKeySequence(QStringLiteral("Alt+B")));
+    connect(dom, &QAction::triggered, this, [this, sym]() { emit depthRequested(sym); });
+
+    connect(MenuIcons::set(menu.addAction(tr("Specification")), &Icons::info), &QAction::triggered,
             this, [this, sym]() { emit specificationRequested(sym); });
     menu.addSeparator();
 
     // ── what the list shows ──
-    const bool starred = m_favourites.contains(sym);
-    connect(MenuIcons::set(menu.addAction(starred ? tr("Remove from Favourites")
-                                                  : tr("Add to Favourites")),
-                           &Icons::star),
-            &QAction::triggered, this, [this, sym]() { toggleFavourite(sym); });
-
-    QAction* hide = MenuIcons::set(menu.addAction(tr("Hide")), &Icons::eyeOff);
-    hide->setShortcut(QKeySequence(Qt::Key_Delete));
+    // "Delete" spelt out after a tab, as MT4 prints it (Qt would print "Del");
+    // the key itself is bound in the constructor.
+    QAction* hide = menu.addAction(tr("Hide") + QStringLiteral("\tDelete"));
     connect(hide, &QAction::triggered, this, [this, sym]() { hideSymbol(sym); });
-
-    connect(MenuIcons::set(menu.addAction(tr("Hide All")), &Icons::eyeOff), &QAction::triggered,
+    connect(menu.addAction(tr("Hide All")), &QAction::triggered,
             this, [this]() { hideAllSymbols(); });
-    QAction* showAll = MenuIcons::set(menu.addAction(tr("Show All")), &Icons::eye);
+    QAction* showAll = menu.addAction(tr("Show All"));
     showAll->setEnabled(!m_hiddenSymbols.isEmpty());
     connect(showAll, &QAction::triggered, this, [this]() { showAllSymbols(); });
-    menu.addSeparator();
+    QAction* symbols = menu.addAction(tr("Symbols"));
+    symbols->setShortcut(QKeySequence(QStringLiteral("Ctrl+U")));
+    connect(symbols, &QAction::triggered, this, [this]() { emit symbolsRequested(); });
+    QMenu* setsMenu = menu.addMenu(tr("Sets"));
+    setsMenu->setStyleSheet(menu.styleSheet());
+    fillSetsMenu(setsMenu);
+
+    const bool starred = m_favourites.contains(sym);
+    connect(menu.addAction(starred ? tr("Remove from Favourites") : tr("Add to Favourites")),
+            &QAction::triggered, this, [this, sym]() { toggleFavourite(sym); });
 
     // ── colour this row ──
     QMenu* colours = menu.addMenu(tr("Colour"));
-    MenuIcons::set(colours->menuAction(), &Icons::palette);
     colours->setStyleSheet(menu.styleSheet());
     struct { const char* key; const char* label; } kColours[] = {
         {"none",   QT_TR_NOOP("None")},
@@ -545,43 +650,53 @@ void WatchlistWidget::openRowMenu(const QPoint& pos) {
     }
     menu.addSeparator();
 
-    // ── columns, flat and checkable, the way MT5 has them ──
+    // ── columns and layout, ticked the way MT4 ticks them ──
     //
     // High and Low are ONE entry there, and a trader who wants the day's range
     // wants both halves of it, so they are toggled together here too.
-    struct { const char* keys; const char* label; MenuIcons::Fn icon; } kCols[] = {
-        {"change",   QT_TR_NOOP("Change"),   &Icons::activity},
-        {"spread",   QT_TR_NOOP("Spread"),   &Icons::arrange},
-        {"high,low", QT_TR_NOOP("High/Low"), &Icons::longShort},
-        {"time",     QT_TR_NOOP("Time"),     &Icons::clock},
+    struct { const char* keys; const char* label; } kCols[] = {
+        {"spread",   QT_TR_NOOP("Spread")},
+        {"high,low", QT_TR_NOOP("High/Low")},
+        {"time",     QT_TR_NOOP("Time")},
+        {"change",   QT_TR_NOOP("Change")},
     };
     for (const auto& oc : kCols) {
         QAction* a = menu.addAction(tr(oc.label));
         a->setCheckable(true);
         const QStringList keys = QString::fromLatin1(oc.keys).split(QLatin1Char(','));
         a->setChecked(!m_hidden.contains(keys.first()));
-        MenuIcons::set(a, oc.icon);
         connect(a, &QAction::triggered, this, [this, keys](bool on) {
             for (const QString& k : keys) {
                 if (on) m_hidden.removeAll(k);
                 else if (!m_hidden.contains(k)) m_hidden << k;
             }
             applyColumns();
+            if (m_autoArrange) autoArrangeColumns();
             emit columnsChanged(m_hidden);
         });
     }
 
+    QAction* arrange = menu.addAction(tr("Auto Arrange"));
+    arrange->setCheckable(true);
+    arrange->setChecked(m_autoArrange);
+    connect(arrange, &QAction::triggered, this, [this](bool on) {
+        setAutoArrange(on);
+        if (on) autoArrangeColumns();
+        emit autoArrangeChanged(on);
+    });
+
     QAction* grid = menu.addAction(tr("Grid"));
     grid->setCheckable(true);
     grid->setChecked(m_grid);
-    MenuIcons::set(grid, &Icons::gridLines);
     connect(grid, &QAction::triggered, this, [this](bool on) {
         setGridVisible(on);
         emit gridChanged(on);
     });
+    menu.addSeparator();
 
-    connect(MenuIcons::set(menu.addAction(tr("Auto Arrange")), &Icons::arrange),
-            &QAction::triggered, this, [this]() { autoArrangeColumns(); });
+    QAction* popup = MenuIcons::set(menu.addAction(tr("Popup Prices")), &Icons::table);
+    popup->setShortcut(QKeySequence(Qt::Key_F10));
+    connect(popup, &QAction::triggered, this, [this, sym]() { emit popupPricesRequested(sym); });
 
     menu.exec(m_table->viewport()->mapToGlobal(pos));
 }

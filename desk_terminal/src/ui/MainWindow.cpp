@@ -19,6 +19,7 @@
 #include "ui/WalletDialog.h"
 #include "ui/SymbolSpecDialog.h"
 #include "ui/ShareTradeDialog.h"
+#include "ui/MarketToolWindows.h"
 #include "core/ApiClient.h"
 #include "core/PriceStream.h"
 #include "core/Profiles.h"
@@ -323,8 +324,9 @@ void MainWindow::buildMenuBar() {
 
     // Same icons as the toolbar buttons that do the same thing, so a trader
     // who learnt one finds it in the other.
-    connect(menuIcon(view->addAction(tr("&Symbols…")), &Icons::checklist),
-            &QAction::triggered, this, &MainWindow::openSymbolsBrowser);
+    QAction* viewSymbols = menuIcon(view->addAction(tr("&Symbols…")), &Icons::checklist);
+    viewSymbols->setShortcut(QKeySequence(QStringLiteral("Ctrl+U")));   // MT4's key
+    connect(viewSymbols, &QAction::triggered, this, &MainWindow::openSymbolsBrowser);
 
     m_marketWatchAction = menuIcon(view->addAction(tr("&Market Watch")), &Icons::table);
     m_marketWatchAction->setCheckable(true);
@@ -1112,6 +1114,11 @@ void MainWindow::connectServices() {
             [this](const QString& s) { onSymbolActivated(s); openOrderWindow(); });
     connect(m_watch, &WatchlistWidget::specificationRequested,
             this, &MainWindow::openSpecification);
+    // The rest of MT4's Market Watch row menu.
+    connect(m_watch, &WatchlistWidget::tickChartRequested, this, &MainWindow::openTickChart);
+    connect(m_watch, &WatchlistWidget::depthRequested, this, &MainWindow::openDepthOfMarket);
+    connect(m_watch, &WatchlistWidget::popupPricesRequested, this, &MainWindow::openPopupPrices);
+    connect(m_watch, &WatchlistWidget::symbolsRequested, this, &MainWindow::openSymbolsBrowser);
     // The blotter's own right-click choices: which columns are on, whether the
     // widths are shared, whether the grid shows.
     m_positions->setHiddenColumns(m_cfg.blotterHiddenColumns);
@@ -1138,6 +1145,8 @@ void MainWindow::connectServices() {
     m_watch->setHiddenSymbols(m_cfg.watchHiddenSymbols);
     m_watch->setSymbolColours(m_cfg.watchSymbolColours);
     m_watch->setGridVisible(m_cfg.watchGrid);
+    m_watch->setAutoArrange(m_cfg.watchAutoArrange);
+    m_watch->setSets(m_cfg.watchSets);
     // View > Market Watch and View > Data Window, restored from the last
     // session. Applied here with the panel's other preferences rather than in
     // buildMenuBar(), which only sets the menu's tick.
@@ -1155,6 +1164,14 @@ void MainWindow::connectServices() {
     });
     connect(m_watch, &WatchlistWidget::gridChanged, this, [this](bool on) {
         m_cfg.watchGrid = on;
+        m_cfg.save();
+    });
+    connect(m_watch, &WatchlistWidget::autoArrangeChanged, this, [this](bool on) {
+        m_cfg.watchAutoArrange = on;
+        m_cfg.save();
+    });
+    connect(m_watch, &WatchlistWidget::setsChanged, this, [this](const QStringList& sets) {
+        m_cfg.watchSets = sets;
         m_cfg.save();
     });
     connect(m_watch, &WatchlistWidget::favouritesChanged, this,
@@ -2028,6 +2045,55 @@ void MainWindow::openOrderWindow() {
 // would break the moment the menu gains a way to name another instrument.
 void MainWindow::openSpecification(const QString& symbol) {
     openSpecificationOn(symbol, this);
+}
+
+// ── Market Watch's MT4 tools ───────────────────────────────────────────────
+// Each window is fed by the live stream and seeded with the last known quote,
+// so it shows a price at once rather than "—" until the next tick. Opening one
+// that is already open brings it forward instead of stacking a second copy.
+
+void MainWindow::openTickChart(const QString& symbol) {
+    if (symbol.isEmpty()) return;
+    if (QPointer<TickChartWindow> w = m_tickCharts.value(symbol)) {
+        w->show(); w->raise(); w->activateWindow();
+        return;
+    }
+    auto* w = new TickChartWindow(symbol, m_specs.value(symbol).digits, this);
+    connect(m_stream, &PriceStream::tickReceived, w, &TickChartWindow::updateQuote);
+    if (m_lastQuotes.contains(symbol)) w->updateQuote(m_lastQuotes.value(symbol));
+    m_tickCharts.insert(symbol, w);
+    w->show();
+}
+
+void MainWindow::openDepthOfMarket(const QString& symbol) {
+    if (symbol.isEmpty()) return;
+    if (QPointer<DepthOfMarketWindow> w = m_depthWindows.value(symbol)) {
+        w->show(); w->raise(); w->activateWindow();
+        return;
+    }
+    auto* w = new DepthOfMarketWindow(symbol, m_specs.value(symbol).digits, this);
+    connect(m_stream, &PriceStream::tickReceived, w, &DepthOfMarketWindow::updateQuote);
+    // Trading from here goes through the order window and its confirmation.
+    connect(w, &DepthOfMarketWindow::newOrderRequested, this, [this](const QString& s) {
+        onSymbolActivated(s);
+        m_watch->selectSymbol(s);
+        openOrderWindow();
+    });
+    if (m_lastQuotes.contains(symbol)) w->updateQuote(m_lastQuotes.value(symbol));
+    m_depthWindows.insert(symbol, w);
+    w->show();
+}
+
+void MainWindow::openPopupPrices(const QString& symbol) {
+    if (symbol.isEmpty()) return;
+    if (!m_popupPrices) {
+        m_popupPrices = new PopupPricesWindow(this);
+        connect(m_stream, &PriceStream::tickReceived, m_popupPrices.data(),
+                &PopupPricesWindow::updateQuote);
+    }
+    m_popupPrices->addSymbol(symbol, m_specs.value(symbol).digits, m_lastQuotes.value(symbol));
+    m_popupPrices->show();
+    m_popupPrices->raise();
 }
 
 void MainWindow::openSpecificationOn(const QString& symbol, QWidget* parent) {

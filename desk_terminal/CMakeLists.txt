@@ -72,6 +72,7 @@ set(SOURCES
     src/ui/ScriptsDialog.cpp
     src/ui/StrategyTesterDialog.cpp
     src/ui/WatchlistWidget.cpp
+    src/ui/MarketToolWindows.cpp
     src/ui/WebChartWidget.cpp
     src/ui/ChartArea.cpp
     src/ui/OrderTicket.cpp
@@ -113,6 +114,7 @@ set(HEADERS
     src/ui/ScriptsDialog.h
     src/ui/StrategyTesterDialog.h
     src/ui/WatchlistWidget.h
+    src/ui/MarketToolWindows.h
     src/ui/WebChartWidget.h
     src/ui/ChartArea.h
     src/ui/OrderTicket.h

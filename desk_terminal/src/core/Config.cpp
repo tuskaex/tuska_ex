@@ -56,6 +56,13 @@ Config Config::load() {
     }
     if (o.contains("windowGeometry")) c.windowGeometry = o.value("windowGeometry").toString();
     if (o.contains("watchGrid")) c.watchGrid = o.value("watchGrid").toBool(true);
+    if (o.contains("watchAutoArrange"))
+        c.watchAutoArrange = o.value("watchAutoArrange").toBool(true);
+    if (o.contains("watchSets")) {
+        c.watchSets.clear();
+        for (const QJsonValue& v : o.value("watchSets").toArray())
+            c.watchSets << v.toString();
+    }
     if (o.contains("watchSymbolColours")) {
         c.watchSymbolColours.clear();
         for (const QJsonValue& v : o.value("watchSymbolColours").toArray())
@@ -157,6 +164,8 @@ bool Config::save() const {
     o["watchFavourites"]    = QJsonArray::fromStringList(watchFavourites);
     o["watchHiddenSymbols"] = QJsonArray::fromStringList(watchHiddenSymbols);
     o["watchGrid"]          = watchGrid;
+    o["watchAutoArrange"]   = watchAutoArrange;
+    o["watchSets"]          = QJsonArray::fromStringList(watchSets);
     o["watchSymbolColours"] = QJsonArray::fromStringList(watchSymbolColours);
     o["tableFontFamily"]    = tableFontFamily;
     o["tableFontSize"]      = tableFontSize;
