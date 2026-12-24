@@ -108,6 +108,10 @@ private:
         // until the daily bar arrives.
         double  dayOpen  = 0.0;
         bool    hasOpen  = false;
+        // The server sends the day's open / high / low (at BID) with each
+        // tick. Once it has, those values are used as they come — the bar
+        // seed and the terminal's own tick tracking no longer touch the row.
+        bool    serverDay = false;
         QString group;
     };
 

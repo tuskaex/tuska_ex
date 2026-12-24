@@ -55,6 +55,11 @@ struct Quote {
     double    ask    = 0.0;
     double    spread = 0.0;
     QDateTime timestamp;
+    // The day's open / high / low of the BID, computed by the server on the
+    // MT4 server day (from 17:00 New York). 0 when the server did not send them.
+    double    dayOpen = 0.0;
+    double    dayHigh = 0.0;
+    double    dayLow  = 0.0;
     bool      valid  = false;
 };
 

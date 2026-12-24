@@ -21,6 +21,7 @@ PRIMEXM_SYMBOL_ALIASES env var).
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import contextlib
 import logging
 import time
@@ -225,7 +226,14 @@ class PrimeXMFeed:
         self._last_quote_mono = time.monotonic()
         self._last_quote_by_symbol: Dict[str, float] = {}
         self._rejected: Set[str] = set()
-        self._tick_queue: asyncio.Queue = asyncio.Queue(maxsize=50_000)
+        # Latest pending quote per symbol, oldest first — NOT a FIFO of every
+        # quote. A symbol that quotes again before the processor reached it
+        # has its pending quote REPLACED and keeps its place in line, so the
+        # backlog is bounded by the number of symbols and a quote is never
+        # more than one processing pass old. It was a 50,000-deep FIFO: at
+        # ~230 quotes/s the processor fell behind and every price (fills,
+        # SL/TP, stop-out, the terminals) ran ~56 s late.
+        self._pending: "OrderedDict[str, dict]" = OrderedDict()
         self.quotes_received = 0
 
     @property
@@ -258,8 +266,8 @@ class PrimeXMFeed:
 
     async def get_tick(self) -> Optional[dict]:
         try:
-            return self._tick_queue.get_nowait()
-        except asyncio.QueueEmpty:
+            return self._pending.popitem(last=False)[1]
+        except KeyError:
             return None
 
     # ── session callbacks ─────────────────────────────────────────────
@@ -363,13 +371,9 @@ class PrimeXMFeed:
             self.quotes_received += 1
             self._last_quote_mono = time.monotonic()
             self._last_quote_by_symbol[sym] = self._last_quote_mono
-            tick = {"symbol": sym, "bid": bid, "ask": ask, "timestamp": ts, "volume": 1}
-            try:
-                self._tick_queue.put_nowait(tick)
-            except asyncio.QueueFull:
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    self._tick_queue.get_nowait()
-                self._tick_queue.put_nowait(tick)
+            # Assigning to an existing key keeps its place in line.
+            self._pending[sym] = {"symbol": sym, "bid": bid, "ask": ask,
+                                  "timestamp": ts, "volume": 1}
 
     async def _silence_watchdog(self) -> None:
         from packages.common.src.market_hours import is_market_open

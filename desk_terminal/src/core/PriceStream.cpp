@@ -107,6 +107,9 @@ void PriceStream::onTextMessage(const QString& msg) {
         q.ask    = o.value("ask").toDouble();
         q.spread = o.value("spread").toDouble();
         q.timestamp = QDateTime::fromString(o.value("timestamp").toString(), Qt::ISODateWithMs);
+        q.dayOpen = o.value("day_open").toDouble();
+        q.dayHigh = o.value("day_high").toDouble();
+        q.dayLow  = o.value("day_low").toDouble();
         q.valid  = !q.symbol.isEmpty();
         if (q.valid) emit tickReceived(q);
     } else if (type == "ping") {
