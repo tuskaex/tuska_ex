@@ -23,6 +23,7 @@ from routes import (
     sub_admins,
     branding,
     indicators,
+    lp_connections,
 )
 
 app_settings = get_settings()
@@ -212,6 +213,7 @@ app.include_router(user_audit_logs.router, prefix=prefix)
 app.include_router(admin_audit_logs.router, prefix=prefix)
 app.include_router(deposit_wallets.router, prefix=prefix)
 app.include_router(notifications.router, prefix=prefix)
+app.include_router(lp_connections.router, prefix=prefix)
 
 
 @app.get("/health")

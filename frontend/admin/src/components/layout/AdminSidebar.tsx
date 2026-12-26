@@ -10,7 +10,7 @@ import { adminApi } from '@/lib/api';
 import {
   LayoutDashboard, Users, CandlestickChart, Wallet, Landmark,
   Settings, Sliders, BarChart3, Gift, Image, LineChart, HeadphonesIcon,
-  UserCog, ChevronDown, ChevronRight, Network, Share2,
+  UserCog, ChevronDown, ChevronRight, Network, Share2, PlugZap,
   DollarSign, Percent, ArrowLeftRight, PanelLeftClose, PanelLeft,
   Receipt, Layers, ShieldCheck, ScrollText, BookOpen, X, Palette, Globe,
 } from 'lucide-react';
@@ -52,6 +52,8 @@ const NAV_ITEMS: NavItem[] = [
   },
   { tenantSafe: true, label: 'Trades', href: '/trades', icon: CandlestickChart, perm: 'trades.view' },
   { tenantSafe: true, label: 'Book Management', href: '/book', icon: BookOpen, perm: 'trades.view' },
+  // Platform only (not tenantSafe): which liquidity provider the whole platform uses.
+  { label: 'LP Connection', href: '/lp-connection', icon: PlugZap, perm: 'config.view' },
   { tenantSafe: true, label: 'Deposits', href: '/deposits', icon: Wallet, perm: 'deposits.view' },
   { tenantSafe: true, label: 'Transactions', href: '/transactions', icon: Receipt, perm: 'deposits.view' },
   { label: 'Banks', href: '/banks', icon: Landmark, perm: 'banks.view' },

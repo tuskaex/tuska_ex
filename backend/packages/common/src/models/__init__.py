@@ -56,6 +56,7 @@ from .system import (
 from .vip import VipPass
 from .share import SharedTrade
 from .charts import CustomIndicator
+from .lp import LPConnection
 
 
 __all__ = [
@@ -89,4 +90,6 @@ __all__ = [
     "SharedTrade",
     # charts
     "CustomIndicator",
+    # liquidity providers
+    "LPConnection",
 ]

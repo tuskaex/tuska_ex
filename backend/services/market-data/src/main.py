@@ -53,6 +53,12 @@ JUMP_ACCEPT_AFTER = 5
 # interleave. Binance silent longer than this → Infoway flows again.
 BINANCE_FRESH_SEC = 10.0
 
+# LP Connection (admin panel): which LP's pricing session the PrimeXM feed
+# holds. Polled from the gateway; status for the admin page goes to Redis.
+LP_CONFIG_PATH = "/api/lp/active-pricing-config"
+LP_CONFIG_INTERVAL_SEC = 10.0
+LP_PRICING_STATUS_KEY = "lp:pricing_status"
+
 
 class MarketDataService:
     def __init__(self):
@@ -183,8 +189,108 @@ class MarketDataService:
             tasks.append(asyncio.create_task(self._binance_crypto_feed()))
         if isinstance(self.feed, InfowayFeed):
             tasks.append(asyncio.create_task(self._feed_reconnect_watchdog()))
+        if isinstance(self.feed, PrimeXMFeed):
+            tasks.append(asyncio.create_task(self._lp_config_loop()))
+            tasks.append(asyncio.create_task(self._lp_status_loop()))
 
         await asyncio.gather(*tasks)
+
+    # ── LP Connection (Admin → LP Connection) ─────────────────────────
+    @staticmethod
+    def _lp_fingerprint(params) -> str:
+        import hashlib
+        if not params:
+            return "none"
+        return hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+
+    async def _lp_config_loop(self) -> None:
+        """Keep the PrimeXM pricing session on the LP the admin made active.
+
+        The feed starts on the PRIMEXM_PRICING_* server settings. Every 10 s
+        it asks the gateway for the active LP: another LP → it logs out and
+        logs on there; no active LP → pricing stops. Gateway unreachable, or
+        no LP registered yet (503) → the current connection is kept."""
+        import hashlib
+        import hmac
+
+        import httpx
+
+        self._lp = {"id": "env", "name": "server settings", "source": "env"}
+        self._lp_error = ""
+        key = settings.CORECEN_LP_API_KEY or ""
+        secret = settings.CORECEN_LP_API_SECRET or ""
+        if not key or not secret:
+            self._lp_error = "CORECEN_LP_API_KEY / CORECEN_LP_API_SECRET not set"
+            logger.warning("LP Connection: %s — pricing keeps its server settings", self._lp_error)
+            return
+        url = (settings.LP_CONFIG_BASE_URL or "http://gateway:8000").rstrip("/") + LP_CONFIG_PATH
+        current = self._lp_fingerprint({
+            "host": settings.PRIMEXM_PRICING_HOST, "port": int(settings.PRIMEXM_PRICING_PORT or 0),
+            "sender_comp_id": settings.PRIMEXM_PRICING_SENDER_COMP_ID,
+            "target_comp_id": settings.PRIMEXM_PRICING_TARGET_COMP_ID,
+            "username": settings.PRIMEXM_PRICING_USERNAME, "password": settings.PRIMEXM_PRICING_PASSWORD,
+            "use_ssl": bool(settings.PRIMEXM_PRICING_SSL),
+        })
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            while self.running:
+                try:
+                    ts = str(int(time.time() * 1000))
+                    sig = hmac.new(secret.encode(), f"GET{LP_CONFIG_PATH}{ts}".encode(),
+                                   hashlib.sha256).hexdigest()
+                    r = await http.get(url, headers={"X-API-Key": key, "X-Timestamp": ts, "X-Signature": sig})
+                    if r.status_code != 200:
+                        try:
+                            detail = (r.json() or {}).get("detail") or r.text[:120]
+                        except ValueError:
+                            detail = r.text[:120]
+                        raise RuntimeError(f"HTTP {r.status_code}: {detail}")
+                    active = (r.json() or {}).get("active")
+                except Exception as exc:
+                    msg = str(exc) or repr(exc)
+                    if msg != self._lp_error:
+                        logger.warning("LP Connection: active LP unavailable (%s) — keeping %s",
+                                       msg, self.feed.connection)
+                    self._lp_error = msg
+                    await asyncio.sleep(LP_CONFIG_INTERVAL_SEC)
+                    continue
+                self._lp_error = ""
+                p = (active or {}).get("pricing") or {}
+                params = None
+                if active and p.get("enabled") and p.get("host") and p.get("port"):
+                    params = {
+                        "host": p["host"], "port": int(p["port"]),
+                        "sender_comp_id": p.get("sender_comp_id") or "",
+                        "target_comp_id": p.get("target_comp_id") or "",
+                        "username": p.get("username") or "", "password": p.get("password") or "",
+                        "use_ssl": bool(p.get("ssl")),
+                    }
+                self._lp = ({"id": active.get("id"), "name": active.get("name"), "source": "platform"}
+                            if active else {"id": None, "name": None, "source": "platform"})
+                fp = self._lp_fingerprint(params)
+                if fp != current:
+                    logger.warning("LP Connection: pricing moves to %s",
+                                   (active or {}).get("name") or "none (no active LP)")
+                    await self.feed.reconfigure(params)
+                    current = fp
+                await asyncio.sleep(LP_CONFIG_INTERVAL_SEC)
+
+    async def _lp_status_loop(self) -> None:
+        """What the admin LP Connection page shows for the pricing session."""
+        while self.running:
+            lp = getattr(self, "_lp", None) or {"id": "env", "name": "server settings", "source": "env"}
+            status = {
+                "lp_id": lp.get("id"), "name": lp.get("name"), "source": lp.get("source"),
+                "connection": self.feed.connection,
+                "logged_on": self.feed.logged_on,
+                "symbols_live": self.feed.symbols_live(30.0),
+                "error": getattr(self, "_lp_error", ""),
+                "updated_at_ms": int(time.time() * 1000),
+            }
+            try:
+                await redis_client.set(LP_PRICING_STATUS_KEY, json.dumps(status), ex=60)
+            except Exception as exc:  # informational only
+                logger.debug("LP pricing status store failed: %s", exc)
+            await asyncio.sleep(5.0)
 
     async def _spread_reload_loop(self):
         while self.running:
