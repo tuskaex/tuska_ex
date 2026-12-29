@@ -9,6 +9,7 @@ import toast from 'react-hot-toast';
 import Link from 'next/link';
 import { usePermission } from '@/hooks/usePermission';
 import { isTenantAdminHost } from '@/lib/tenantBrand';
+import { NewClientModal } from '@/components/ClientAdminModals';
 import {
   ArrowDown,
   ArrowUp,
@@ -150,6 +151,7 @@ const COLUMNS: { key: SortKey; label: string; align?: 'right' }[] = [
 
 export default function UsersPage() {
   const { can } = usePermission();
+  const [newClientOpen, setNewClientOpen] = useState(false);
   const router = useRouter();
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -454,13 +456,31 @@ export default function UsersPage() {
               {loading ? 'Loading...' : `${total} total users`}
             </p>
           </div>
-          <button type="button" onClick={exportCsv} className={cn(
-            'inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-border-primary',
-            'bg-bg-secondary text-sm text-text-primary font-medium transition-fast hover:bg-bg-hover',
-          )}>
-            <Download size={16} className="text-text-secondary" />
-            Export CSV
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link href="/users/online" className={cn(
+              'inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-border-primary',
+              'bg-bg-secondary text-sm text-text-primary font-medium transition-fast hover:bg-bg-hover',
+            )}>
+              <span className="w-2 h-2 rounded-full bg-success" />
+              Online users
+            </Link>
+            <button type="button" onClick={exportCsv} className={cn(
+              'inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-border-primary',
+              'bg-bg-secondary text-sm text-text-primary font-medium transition-fast hover:bg-bg-hover',
+            )}>
+              <Download size={16} className="text-text-secondary" />
+              Export CSV
+            </button>
+            {can('users.create') && (
+              <button type="button" onClick={() => setNewClientOpen(true)} className={cn(
+                'inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg',
+                'bg-accent text-sm text-white font-semibold transition-fast hover:bg-accent-dark',
+              )}>
+                <Plus size={16} />
+                New client
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Filters */}
@@ -936,6 +956,7 @@ export default function UsersPage() {
           </div>
         </div>
       </Modal>
+      <NewClientModal open={newClientOpen} onClose={() => setNewClientOpen(false)} onCreated={fetchUsers} />
     </>
   );
 }

@@ -27,6 +27,14 @@ async def list_account_types(db: AsyncSession, admin) -> dict:
         .order_by(AccountGroup.name)
     )
     rows = result.scalars().all()
+    # The caller's own clients only (platform pool, or this sub-broker's).
+    from packages.common.src.models import User
+    counts = dict((await db.execute(
+        select(TradingAccount.account_group_id, func.count(TradingAccount.id))
+        .join(User, User.id == TradingAccount.user_id)
+        .where(owned_by(User.assigned_admin_id, admin_owner_id(admin)))
+        .group_by(TradingAccount.account_group_id)
+    )).all())
     return {
         "items": [
             AccountTypeOut(
@@ -41,6 +49,7 @@ async def list_account_types(db: AsyncSession, admin) -> dict:
                 is_demo=bool(g.is_demo),
                 is_active=bool(g.is_active),
                 created_at=g.created_at,
+                accounts_count=int(counts.get(g.id, 0)),
             )
             for g in rows
         ]

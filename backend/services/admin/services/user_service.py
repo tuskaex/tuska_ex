@@ -248,9 +248,17 @@ async def get_user_detail(user_id: uuid.UUID, db: AsyncSession):
         )
         open_positions = pos_q.scalar() or 0
 
+    group_names: dict = {}
+    gids = {a.account_group_id for a in accounts if a.account_group_id}
+    if gids:
+        from packages.common.src.models import AccountGroup
+        group_names = {g.id: g.name for g in (await db.execute(
+            select(AccountGroup).where(AccountGroup.id.in_(gids)))).scalars().all()}
+
     return UserDetailOut(
         user=UserOut(**_user_to_out(user)),
-        accounts=[TradingAccountOut(**_account_to_out(a)) for a in accounts],
+        accounts=[TradingAccountOut(**_account_to_out(a), account_type=group_names.get(a.account_group_id))
+                  for a in accounts],
         total_deposit=total_deposit,
         total_withdrawal=total_withdrawal,
         total_trades=total_trades,

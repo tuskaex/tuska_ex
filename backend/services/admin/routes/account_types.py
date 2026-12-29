@@ -21,6 +21,17 @@ async def list_account_types(
     return await account_type_service.list_account_types(db=db, admin=admin)
 
 
+@router.get("/{group_id}/accounts")
+async def list_group_accounts(
+    group_id: uuid.UUID,
+    admin: User = Depends(require_permission("config.view", tenant_safe=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """The caller's own clients' trading accounts that use this account type."""
+    from services import client_admin_service
+    return await client_admin_service.list_group_accounts(group_id=group_id, db=db, admin=admin)
+
+
 @router.post("")
 async def create_account_type(
     body: AccountTypeIn,

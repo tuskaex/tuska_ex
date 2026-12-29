@@ -15,10 +15,10 @@ router = APIRouter(prefix="/employees", tags=["Employees"])
 # Static catalog of permissions the admin UI renders as checkboxes. Keep in sync
 # with require_permission() call sites across the admin backend.
 PERMISSION_CATALOG = {
-    "Users":       ["users.view", "users.add_fund", "users.deduct_fund", "users.ban", "users.block_trading", "users.kill_switch"],
+    "Users":       ["users.view", "users.create", "users.reset_password", "users.change_group", "users.add_fund", "users.deduct_fund", "users.ban", "users.block_trading", "users.kill_switch"],
     "KYC":         ["kyc.view", "kyc.manage"],
-    "Deposits":    ["deposits.view", "deposits.approve", "deposits.reject"],
-    "Withdrawals": ["withdrawals.view", "withdrawals.approve", "withdrawals.reject"],
+    "Deposits":    ["deposits.view", "deposits.approve", "deposits.reject", "deposits.edit"],
+    "Withdrawals": ["withdrawals.view", "withdrawals.approve", "withdrawals.reject", "withdrawals.edit"],
     "Trading":     ["trades.view", "trades.modify", "trades.close", "trades.create", "positions.view", "orders.view"],
     "Social":      ["social.view", "social.manage"],
     "Banks":       ["banks.view", "banks.create", "banks.update"],

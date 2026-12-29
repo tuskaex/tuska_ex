@@ -93,6 +93,7 @@ class AccountTypeOut(BaseModel):
     is_demo: bool
     is_active: bool
     created_at: Optional[datetime] = None
+    accounts_count: int = 0
 
     class Config:
         from_attributes = True
@@ -114,6 +115,7 @@ class TradingAccountOut(BaseModel):
     is_demo: bool
     is_active: bool
     created_at: Optional[datetime] = None
+    account_type: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -179,6 +181,11 @@ class PositionOut(BaseModel):
     # per-symbol hardcoded fallback that produced 100× mismatches on
     # silver (XAGUSD: hardcoded 50 vs DB 5000).
     contract_size: Optional[float] = None
+    # Multiply a P&L in the instrument's quote currency by this to get USD
+    # (1 for xxxUSD; 1/price for USDxxx; cross rate otherwise). The trades
+    # page applies it to its live tick P&L so JPY/CHF/... rows show dollars.
+    pnl_factor: Optional[float] = None
+    digits: Optional[int] = None
 
     class Config:
         from_attributes = True
@@ -267,6 +274,18 @@ class CreateTradeRequest(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     comment: Optional[str] = None
+    # Admin-chosen open time (UTC). Empty = now. Must not be in the future.
+    open_time: Optional[datetime] = None
+
+
+class AdminModifyOrderRequest(BaseModel):
+    """Edit a client's pending order. 0 for stop_loss / take_profit clears it."""
+    price: Optional[float] = None
+    stop_limit_price: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
+    lots: Optional[float] = None
+    reason: Optional[str] = None
 
 
 class BulkCreateTradeRequest(BaseModel):
@@ -286,6 +305,7 @@ class BulkCreateTradeRequest(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     comment: Optional[str] = None
+    open_time: Optional[datetime] = None
 
 
 class DepositOut(BaseModel):

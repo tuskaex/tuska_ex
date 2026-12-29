@@ -9,6 +9,7 @@ from dependencies import require_permission, require_owned_row
 from packages.common.src.models import User
 from packages.common.src.admin_schemas import RejectRequest
 from services import deposit_service
+from services import finance_edit_service
 
 
 class MarkPaidRequest(BaseModel):
@@ -75,6 +76,58 @@ async def list_all_withdrawals(
         page=page, per_page=per_page, status=status, user_id=user_id, db=db,
         scope_admin=admin,
     )
+
+
+def _ip(request: Request):
+    return request.client.host if request.client else None
+
+
+@router.put("/deposits/{deposit_id}")
+async def edit_deposit(
+    deposit_id: uuid.UUID,
+    body: finance_edit_service.EditAmountRequest,
+    request: Request,
+    admin: User = Depends(require_owned_row("deposits.edit", "Deposit", "deposit_id")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Change a deposit's amount; an approved deposit's balance follows."""
+    return await finance_edit_service.edit_deposit(deposit_id, body, admin.id, _ip(request), db)
+
+
+@router.delete("/deposits/{deposit_id}")
+async def delete_deposit(
+    deposit_id: uuid.UUID,
+    request: Request,
+    reason: str = Query(None),
+    admin: User = Depends(require_owned_row("deposits.edit", "Deposit", "deposit_id")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a deposit; what it added to the balance is taken back."""
+    return await finance_edit_service.delete_deposit(deposit_id, reason, admin.id, _ip(request), db)
+
+
+@router.put("/withdrawals/{withdrawal_id}")
+async def edit_withdrawal(
+    withdrawal_id: uuid.UUID,
+    body: finance_edit_service.EditAmountRequest,
+    request: Request,
+    admin: User = Depends(require_owned_row("withdrawals.edit", "Withdrawal", "withdrawal_id")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Change a withdrawal's amount; the balance follows the difference."""
+    return await finance_edit_service.edit_withdrawal(withdrawal_id, body, admin.id, _ip(request), db)
+
+
+@router.delete("/withdrawals/{withdrawal_id}")
+async def delete_withdrawal(
+    withdrawal_id: uuid.UUID,
+    request: Request,
+    reason: str = Query(None),
+    admin: User = Depends(require_owned_row("withdrawals.edit", "Withdrawal", "withdrawal_id")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a withdrawal; what it took from the balance is given back."""
+    return await finance_edit_service.delete_withdrawal(withdrawal_id, reason, admin.id, _ip(request), db)
 
 
 @router.post("/deposits/{deposit_id}/approve")

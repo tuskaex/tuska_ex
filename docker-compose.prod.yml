@@ -146,6 +146,9 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_PLATFORM_ADMIN_HOST: admin.tuskaex.com
+        # Users → Login as opens the client's session here (the trading
+        # app), not tuskaex.com.
+        NEXT_PUBLIC_TRADER_URL: https://trade.tuskaex.com
     ports: !override
       - "127.0.0.1:3013:3001"
     environment:

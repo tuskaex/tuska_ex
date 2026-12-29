@@ -133,15 +133,33 @@ async def get_current_user(
     # The AuthProvider in the trader app also fires a /auth/me heartbeat
     # every 60s as a safety net for pages that don't poll API on their own.
     # Fire-and-forget so a Redis blip never breaks an authenticated request.
-    try:
-        from .redis_client import redis_client
-        await redis_client.set(f"presence:user:{user_id}", "1", ex=300)
-    except Exception:
-        pass
+    await mark_presence(user_id, request, "web")
     return {
         "user_id": user_id,
         "role": payload["role"],
     }
+
+
+async def mark_presence(user_id, request: Request, source: str, account_number: str | None = None) -> None:
+    """Remember that this user is online for 5 minutes, with IP, device and
+    where from (web / desktop). Any non-empty value means online (admin users
+    list); the admin Online users page reads the details. Fire-and-forget."""
+    try:
+        import json as _json
+        from datetime import datetime as _dt, timezone as _tz
+        from .redis_client import redis_client
+        from .rate_limit import client_ip_for_inet
+        val = {
+            "ip": client_ip_for_inet(request),
+            "ua": (request.headers.get("user-agent") or "")[:300],
+            "src": source,
+            "ts": _dt.now(_tz.utc).isoformat(timespec="seconds"),
+        }
+        if account_number:
+            val["acct"] = account_number
+        await redis_client.set(f"presence:user:{user_id}", _json.dumps(val), ex=300)
+    except Exception:
+        pass
 
 
 async def require_admin(current_user: dict = Depends(get_current_user)) -> dict:

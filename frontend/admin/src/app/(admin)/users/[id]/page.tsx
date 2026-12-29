@@ -8,10 +8,12 @@ import { adminApi } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { formatNumber, formatDateTime } from '@/lib/formatters';
 import { downloadReportPdf, fmtMoney, fmtWhen } from '@/lib/pdf';
+import { usePermission } from '@/hooks/usePermission';
+import { AddAccountModal, ChangeGroupModal, ResetPasswordModal, type ClientAccountLite } from '@/components/ClientAdminModals';
 import {
   ArrowLeft, ArrowDownCircle, ArrowUpCircle, CreditCard, DollarSign,
   Loader2, Mail, MapPin, Phone, Shield, UserRound, Wallet, Activity,
-  TrendingUp, TrendingDown, History as HistoryIcon, Receipt, FileText,
+  TrendingUp, TrendingDown, History as HistoryIcon, Receipt, FileText, KeyRound, Plus, Layers,
 } from 'lucide-react';
 
 // Per-user comprehensive ledger view. The page is tabbed so the load
@@ -50,6 +52,8 @@ interface UserDetail {
     currency: string;
     is_demo: boolean;
     is_active: boolean;
+    account_group_id?: string | null;
+    account_type?: string | null;
   }[];
   total_deposit: number;
   total_withdrawal: number;
@@ -194,6 +198,16 @@ export default function UserDetailPage() {
   const [depLoading, setDepLoading] = useState(false);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRow[]>([]);
   const [wdLoading, setWdLoading] = useState(false);
+
+  const { can } = usePermission();
+  const [pwOpen, setPwOpen] = useState(false);
+  const [pwTarget, setPwTarget] = useState<'login' | 'master' | 'investor'>('login');
+  const [pwAccountId, setPwAccountId] = useState<string | undefined>(undefined);
+  const [addAccOpen, setAddAccOpen] = useState(false);
+  const [groupAcc, setGroupAcc] = useState<ClientAccountLite | null>(null);
+  const openPw = (target: 'login' | 'master' | 'investor', accountId?: string) => {
+    setPwTarget(target); setPwAccountId(accountId); setPwOpen(true);
+  };
 
   const fetchUser = useCallback(async () => {
     setLoading(true);
@@ -342,6 +356,15 @@ export default function UserDetailPage() {
             >
               <FileText size={14} className="text-text-secondary" /> Statement PDF
             </button>
+            {can('users.reset_password') && (
+              <button
+                type="button"
+                onClick={() => openPw('login')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-primary bg-bg-secondary text-xs font-semibold text-text-primary transition-fast hover:bg-bg-hover"
+              >
+                <KeyRound size={14} className="text-text-secondary" /> Set password
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -399,7 +422,18 @@ export default function UserDetailPage() {
 
           {/* Trading Accounts */}
           <div className="bg-bg-secondary border border-border-primary rounded-lg p-5">
-            <h2 className="text-base font-bold text-text-primary mb-4">Trading Accounts ({accounts.length})</h2>
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <h2 className="text-base font-bold text-text-primary">Trading Accounts ({accounts.length})</h2>
+              {can('users.create') && (
+                <button
+                  type="button"
+                  onClick={() => setAddAccOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-white text-xs font-semibold transition-fast hover:bg-accent-dark"
+                >
+                  <Plus size={14} /> Open account
+                </button>
+              )}
+            </div>
             {accounts.length === 0 ? (
               <p className="text-sm text-text-tertiary py-6 text-center">No trading accounts</p>
             ) : (
@@ -409,11 +443,25 @@ export default function UserDetailPage() {
                     <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                       <div>
                         <p className="text-sm font-semibold text-text-primary font-mono">{a.account_number}</p>
-                        <p className="text-xs text-text-tertiary">{a.currency} · Leverage {a.leverage}:1 {a.is_demo ? '· Demo' : ''}</p>
+                        <p className="text-xs text-text-tertiary">{a.account_type ? `${a.account_type} · ` : ''}{a.currency} · Leverage {a.leverage}:1 {a.is_demo ? '· Demo' : ''}</p>
                       </div>
-                      <span className={cn('px-2 py-1 rounded text-xxs font-semibold', a.is_active ? 'bg-success/15 text-success' : 'bg-danger/15 text-danger')}>
-                        {a.is_active ? 'Active' : 'Inactive'}
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {can('users.change_group') && (
+                          <button type="button" onClick={() => setGroupAcc(a)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-border-primary text-xxs font-semibold text-text-secondary hover:bg-bg-hover">
+                            <Layers size={12} /> Change type
+                          </button>
+                        )}
+                        {can('users.reset_password') && (
+                          <button type="button" onClick={() => openPw('master', a.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-border-primary text-xxs font-semibold text-text-secondary hover:bg-bg-hover">
+                            <KeyRound size={12} /> Password
+                          </button>
+                        )}
+                        <span className={cn('px-2 py-1 rounded text-xxs font-semibold', a.is_active ? 'bg-success/15 text-success' : 'bg-danger/15 text-danger')}>
+                          {a.is_active ? 'Active' : 'Inactive'}
+                        </span>
+                      </div>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                       <InfoRow label="Balance" value={`$${fmt(a.balance)}`} mono />
@@ -546,6 +594,10 @@ export default function UserDetailPage() {
           ])}
         />
       )}
+      <ResetPasswordModal open={pwOpen} onClose={() => setPwOpen(false)} userId={userId}
+        accounts={accounts} defaultTarget={pwTarget} defaultAccountId={pwAccountId} />
+      <AddAccountModal open={addAccOpen} onClose={() => setAddAccOpen(false)} userId={userId} onDone={fetchUser} />
+      <ChangeGroupModal open={!!groupAcc} onClose={() => setGroupAcc(null)} userId={userId} account={groupAcc} onDone={fetchUser} />
     </div>
   );
 }

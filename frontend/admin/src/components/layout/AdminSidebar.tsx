@@ -8,7 +8,7 @@ import { useTenantBrand } from '@/hooks/useTenantBrand';
 import { monogram } from '@/lib/tenantBrand';
 import { adminApi } from '@/lib/api';
 import {
-  LayoutDashboard, Users, CandlestickChart, Wallet, Landmark,
+  LayoutDashboard, Users, CandlestickChart, Wallet, Landmark, Radio,
   Settings, Sliders, BarChart3, Gift, Image, LineChart, HeadphonesIcon,
   UserCog, ChevronDown, ChevronRight, Network, Share2,
   DollarSign, Percent, ArrowLeftRight, PanelLeftClose, PanelLeft,
@@ -46,6 +46,7 @@ const NAV_ITEMS: NavItem[] = [
   // and get a 403 on click. Super-admins hold '*', so nothing changes for them.
   { tenantSafe: true, label: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, perm: 'analytics.view' },
   { tenantSafe: true, label: 'Users', href: '/users', icon: Users, perm: 'users.view' },
+  { tenantSafe: true, label: 'Online users', href: '/users/online', icon: Radio, perm: 'users.view' },
   {
     tenantSafe: true,
     label: 'Identity verification',
