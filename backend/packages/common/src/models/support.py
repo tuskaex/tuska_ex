@@ -70,4 +70,7 @@ class Banner(Base):
     ends_at = Column(DateTime(timezone=True))
     is_active = Column(Boolean, default=True)
     click_count = Column(Integer, default=0)
+    # NULL = a platform banner; otherwise the sub-broker whose clients see it.
+    # Clients only ever see their own owner's banners (gateway banner_service).
+    owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)

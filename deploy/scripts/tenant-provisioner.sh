@@ -28,8 +28,16 @@ PG_USER="$(env_val POSTGRES_USER)"; PG_DB="$(env_val POSTGRES_DB)"
 PG="docker exec ${PG_CONTAINER:-tuskaex-postgres-1} psql -U ${PG_USER:-tuskaex} -d ${PG_DB:-tuskaex} -tA -v ON_ERROR_STOP=1"
 RETRY_AFTER_FAIL=1200   # seconds between certificate attempts for one domain
 
-# Cloudflare origin certificate, for names Let's Encrypt has not covered yet.
-export CERT="${CERT:-/etc/ssl/cloudflare/origin.pem}" CERT_KEY="${CERT_KEY:-/etc/ssl/cloudflare/origin-key.pem}"
+# Cloudflare origin certificate, for names Let's Encrypt has not covered yet:
+# connect-tenant-domain.sh picks it (tuskaex-origin.pem on the split backend VPS,
+# origin.pem on a single server). Only passed on when set explicitly.
+[ -n "${CERT:-}" ] && export CERT CERT_KEY
+export REPO_DIR="$DIR"
+
+# Must match CONF_PREFIX in connect-tenant-domain.sh. Not tenant-*: another
+# platform's provisioner on the same nginx deletes every tenant-*.conf it does
+# not own, and this one would delete theirs.
+CONF_PREFIX="tuskaex-tenant-"
 
 exec 9>/run/tuskaex-tenant-provisioner.lock
 flock -n 9 || exit 0
@@ -57,31 +65,38 @@ reaches_us() {
   [ "$got" = "$token" ]
 }
 
-ROWS=$($PG -c "SELECT custom_domain, coalesce(app_subdomain,''), coalesce(admin_subdomain,'')
+ROWS=$($PG -c "SELECT custom_domain, coalesce(app_subdomain,''), coalesce(admin_subdomain,''),
+                      CASE WHEN website_enabled THEN 'site' ELSE '' END
                FROM users
                WHERE custom_domain IS NOT NULL AND status='active'
                  AND role IN ('sub_admin','super_admin')" 2>/dev/null) || { log "database unreachable"; exit 0; }
 
 WANTED=""
-while IFS='|' read -r DOMAIN APP ADMIN; do
+while IFS='|' read -r DOMAIN APP ADMIN WEBSITE; do
   [ -n "$DOMAIN" ] || continue
   echo "$DOMAIN" | grep -qE '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' || continue
   WANTED="$WANTED $DOMAIN"
 
+  # Split mode: an app subdomain plus the website switched on puts the website
+  # on the apex and www and the client area on the subdomain
+  # (tenant_hosts.hostnames_for); the vhost then serves all of them.
+  SITE=""; [ -n "$APP" ] && [ "$WEBSITE" = "site" ] && SITE=1
   ARGS=("$DOMAIN")
   [ -n "$APP" ] && ARGS+=(--app "$APP")
+  [ -n "$SITE" ] && ARGS+=(--site)
   [ -n "$ADMIN" ] && ARGS+=(--admin "$ADMIN")
   if [ -n "$APP" ]; then NAMES=("$APP.$DOMAIN"); else NAMES=("$DOMAIN" "www.$DOMAIN"); fi
+  [ -n "$SITE" ] && NAMES+=("$DOMAIN" "www.$DOMAIN")
   [ -n "$ADMIN" ] && NAMES+=("$ADMIN.$DOMAIN")
 
-  SIG="${APP}|${ADMIN}"
+  SIG="${APP}|${ADMIN}|${SITE}"
   STATE="$STATE_DIR/$DOMAIN"
   OLD_SIG=$(sed -n 's/^sig=//p' "$STATE" 2>/dev/null)
   CERT_NAMES=$(sed -n 's/^certnames=//p' "$STATE" 2>/dev/null)
   LAST_FAIL=$(sed -n 's/^lastfail=//p' "$STATE" 2>/dev/null)
 
   # 1. vhost (re)written when missing or when the subdomain layout changed.
-  if [ ! -e "$NGINX_ENABLED/tenant-$DOMAIN.conf" ] || [ "$SIG" != "$OLD_SIG" ]; then
+  if [ ! -e "$NGINX_ENABLED/$CONF_PREFIX$DOMAIN.conf" ] || [ "$SIG" != "$OLD_SIG" ]; then
     log "$DOMAIN: writing vhost"
     bash "$CONNECT" "${ARGS[@]}" >/dev/null 2>&1 || log "$DOMAIN: vhost write failed"
     CERT_NAMES=""
@@ -148,9 +163,9 @@ while IFS='|' read -r DOMAIN APP ADMIN; do
 done <<< "$ROWS"
 
 # 5. Domains no longer connected to an active broker stop being served.
-for f in "$NGINX_ENABLED"/tenant-*.conf; do
+for f in "$NGINX_ENABLED/$CONF_PREFIX"*.conf; do
   [ -e "$f" ] || continue
-  d=$(basename "$f" .conf); d=${d#tenant-}
+  d=$(basename "$f" .conf); d=${d#"$CONF_PREFIX"}
   # Only per-domain vhosts. deploy/nginx/tenant-catchall.conf shares the prefix
   # and serves every tenant; removing it would take them all offline.
   case "$d" in *.*) ;; *) continue ;; esac

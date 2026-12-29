@@ -61,6 +61,13 @@ export default function DepositWalletsPage() {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState<string | null>(null);
+  const [isTenant, setIsTenant] = useState(false);
+
+  useEffect(() => {
+    adminApi.get<{ role?: string }>('/auth/me')
+      .then((me) => setIsTenant(me?.role === 'sub_admin' || me?.role === 'tenant_staff'))
+      .catch(() => {});
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -130,6 +137,12 @@ export default function DepositWalletsPage() {
           Users send to these addresses; the chain verifier credits the user once
           the transfer is confirmed on-chain.
         </p>
+        {isTenant && (
+          <p className="text-xxs text-text-secondary mt-1">
+            These are your own addresses, used for your clients only. Until you set one,
+            your clients deposit to the platform&apos;s addresses.
+          </p>
+        )}
       </div>
 
       {loading ? (

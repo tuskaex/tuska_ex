@@ -133,15 +133,33 @@ async def get_current_user(
     # The AuthProvider in the trader app also fires a /auth/me heartbeat
     # every 60s as a safety net for pages that don't poll API on their own.
     # Fire-and-forget so a Redis blip never breaks an authenticated request.
-    try:
-        from .redis_client import redis_client
-        await redis_client.set(f"presence:user:{user_id}", "1", ex=300)
-    except Exception:
-        pass
+    await mark_presence(user_id, request, "web")
     return {
         "user_id": user_id,
         "role": payload["role"],
     }
+
+
+async def mark_presence(user_id, request: Request, source: str, account_number: str | None = None) -> None:
+    """Remember that this user is online for 5 minutes, with IP, device and
+    where from (web / desktop). Any non-empty value means online (admin users
+    list); the admin Online users page reads the details. Fire-and-forget."""
+    try:
+        import json as _json
+        from datetime import datetime as _dt, timezone as _tz
+        from .redis_client import redis_client
+        from .rate_limit import client_ip_for_inet
+        val = {
+            "ip": client_ip_for_inet(request),
+            "ua": (request.headers.get("user-agent") or "")[:300],
+            "src": source,
+            "ts": _dt.now(_tz.utc).isoformat(timespec="seconds"),
+        }
+        if account_number:
+            val["acct"] = account_number
+        await redis_client.set(f"presence:user:{user_id}", _json.dumps(val), ex=300)
+    except Exception:
+        pass
 
 
 async def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
@@ -228,3 +246,19 @@ async def require_super_admin(current_user: dict = Depends(get_current_user)) ->
     if current_user["role"] != "super_admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Super admin access required")
     return current_user
+
+
+async def get_optional_user_id(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[UUID]:
+    """The caller's user id when a valid token is present, else None. For
+    public endpoints that personalise only when the caller is known (e.g.
+    a sub-broker's own spread on price snapshots). Never raises."""
+    token = _extract_bearer_token(request, credentials)
+    if not token:
+        return None
+    try:
+        return UUID(decode_token(token)["sub"])
+    except Exception:
+        return None

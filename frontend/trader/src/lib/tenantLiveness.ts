@@ -13,7 +13,8 @@ import { NextResponse } from 'next/server';
  */
 const TTL_MS = 60_000;
 const MAX_ENTRIES = 500;
-const cache = new Map<string, { live: boolean; at: number }>();
+type TenantHostInfo = { live: boolean; website: boolean; appHost: string };
+const cache = new Map<string, TenantHostInfo & { at: number }>();
 
 function adminApiBase(): string {
   return (
@@ -24,26 +25,38 @@ function adminApiBase(): string {
 }
 
 export async function tenantHostIsLive(host: string): Promise<boolean> {
+  return (await tenantHostInfo(host)).live;
+}
+
+/**
+ * Live (see above), whether the broker's public website is switched on, and —
+ * when that website has the apex to itself — the host of their client area
+ * (`trade.broker.com`; '' when one host serves both).
+ * The website flag fails CLOSED: unknown means the old login-only behaviour.
+ */
+export async function tenantHostInfo(host: string): Promise<TenantHostInfo> {
   const key = (host.split(':')[0] || host).toLowerCase();
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.live;
+  if (hit && Date.now() - hit.at < TTL_MS) return { live: hit.live, website: hit.website, appHost: hit.appHost };
   try {
     const res = await fetch(
       `${adminApiBase()}/api/v1/public/branding/by-domain?domain=${encodeURIComponent(key)}`,
       { cache: 'no-store', signal: AbortSignal.timeout(2500) },
     );
-    if (!res.ok) return true;
-    const data = (await res.json()) as { active?: boolean };
+    if (!res.ok) return { live: true, website: false, appHost: '' };
+    const data = (await res.json()) as { active?: boolean; website_enabled?: boolean; app_host?: string | null };
     // An older API without the flag answers undefined: treat as live.
     const live = data?.active !== false;
+    const website = live && data?.website_enabled === true;
+    const appHost = website && typeof data?.app_host === 'string' ? data.app_host.toLowerCase() : '';
     if (cache.size >= MAX_ENTRIES) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
-    cache.set(key, { live, at: Date.now() });
-    return live;
+    cache.set(key, { live, website, appHost, at: Date.now() });
+    return { live, website, appHost };
   } catch {
-    return true;
+    return { live: true, website: false, appHost: '' };
   }
 }
 

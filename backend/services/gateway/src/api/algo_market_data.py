@@ -47,6 +47,26 @@ WS_HEARTBEAT_INTERVAL = 30
 _DRAIN_MAX = 5000
 
 
+async def _owner_for_account_number(account_number: str):
+    """Sub-broker owning the API key's trading account (None = platform)."""
+    from packages.common.src.models import TradingAccount
+    from packages.common.src.tenant_scope import client_owner_id
+    async with AsyncSessionLocal() as db:
+        uid = (await db.execute(
+            select(TradingAccount.user_id).where(TradingAccount.account_number == account_number)
+        )).scalar_one_or_none()
+        return await client_owner_id(db, uid)
+
+
+async def _requote(owner, tick: dict) -> dict:
+    """Tick re-quoted with the owner's own spread (tenant_quotes)."""
+    if owner is None:
+        return tick
+    from packages.common.src import tenant_quotes
+    async with AsyncSessionLocal() as db:
+        return await tenant_quotes.rewrite_tick(db, owner, tick)
+
+
 def _hash_secret(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -139,7 +159,7 @@ async def algo_price(
     x_api_secret: str = Header(default="", alias="X-Api-Secret"),
 ):
     """Return the current bid/ask snapshot for one symbol."""
-    await validate_api_credentials(x_api_key, x_api_secret)
+    _, account_number = await validate_api_credentials(x_api_key, x_api_secret)
 
     symbol_upper = symbol.upper()
 
@@ -157,7 +177,7 @@ async def algo_price(
     if not raw:
         raise HTTPException(status_code=503, detail=f"No price data for {symbol_upper}")
 
-    tick = json.loads(raw)
+    tick = await _requote(await _owner_for_account_number(account_number), json.loads(raw))
     bid = float(tick["bid"])
     ask = float(tick["ask"])
     return {
@@ -180,7 +200,8 @@ async def algo_prices(
 ):
     """Return snapshots for multiple symbols in one call. Symbols with no current
     tick are omitted from the response (not an error)."""
-    await validate_api_credentials(x_api_key, x_api_secret)
+    _, account_number = await validate_api_credentials(x_api_key, x_api_secret)
+    prices_owner = await _owner_for_account_number(account_number)
 
     async with AsyncSessionLocal() as db:
         if symbols:
@@ -222,7 +243,7 @@ async def algo_prices(
         if not raw:
             continue
         try:
-            tick = json.loads(raw)
+            tick = await _requote(prices_owner, json.loads(raw))
             bid = float(tick["bid"])
             ask = float(tick["ask"])
         except (json.JSONDecodeError, KeyError, ValueError, TypeError):
@@ -395,6 +416,7 @@ async def algo_prices_ws(websocket: WebSocket) -> None:
         return
 
     await websocket.send_json({"status": "authenticated", "account": account_number})
+    ws_owner = await _owner_for_account_number(account_number)
 
     pubsub = redis_client.pubsub()
     await pubsub.subscribe(PriceChannel.PRICE_CHANNEL)
@@ -426,10 +448,23 @@ async def algo_prices_ws(websocket: WebSocket) -> None:
 
     drain_task = asyncio.create_task(_drain_client())
 
+    # Per-account spread (USER_SPREAD_AT_EXECUTION): the terminal shows the
+    # quote this account fills at. Empty map = its usual quote.
+    from packages.common.src.user_spread import user_spread_cache, rewrite_tick as account_rewrite_tick
+    overrides: dict = {}
+    overrides_at = -1e9
+
     try:
         loop = asyncio.get_event_loop()
         last_ping = loop.time()
         while not client_gone.is_set():
+            if loop.time() - overrides_at >= 10:
+                try:
+                    overrides = await user_spread_cache.for_account(account_number=account_number)
+                except Exception as exc:
+                    logger.warning("algo stream: per-account spread unavailable: %s", exc)
+                    overrides = {}
+                overrides_at = loop.time()
             # Send the NEWEST tick per symbol, not every tick in order — the
             # same conflation /ws/prices does for the web terminal and the app.
             # Relaying one by one meant any client a little slower than the
@@ -451,7 +486,26 @@ async def algo_prices_ws(websocket: WebSocket) -> None:
                     except (json.JSONDecodeError, TypeError, AttributeError):
                         pass
                 message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.0)
-            for tick in latest.values():
+            ticks = list(latest.values())
+            own_ticks = []
+            if ticks and overrides:
+                rest = []
+                for t in ticks:
+                    try:
+                        r = account_rewrite_tick(overrides, t)
+                    except (TypeError, ValueError, AttributeError):
+                        r = None
+                    (own_ticks.append(r) if r is not None else rest.append(t))
+                ticks = rest
+            if ticks and ws_owner is not None:
+                # A sub-broker's client: re-quote with their own spread
+                # (tenant_quotes), one session per pass, not per tick.
+                from packages.common.src import tenant_quotes
+                async with AsyncSessionLocal() as db:
+                    if await tenant_quotes.owner_has_spreads(db, ws_owner):
+                        ticks = [await tenant_quotes.rewrite_tick(db, ws_owner, t) for t in ticks]
+            ticks = own_ticks + ticks
+            for tick in ticks:
                 tick["type"] = "tick"
                 await websocket.send_json(tick)
 

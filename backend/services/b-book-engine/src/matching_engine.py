@@ -111,6 +111,14 @@ class MatchingEngine:
                             continue
 
                         bid, ask = price_data
+                        # Trigger and fill on the quote the account's terminal
+                        # shows: its own spread rule (USER_SPREAD_AT_EXECUTION),
+                        # else its sub-broker's quote, else the broadcast.
+                        acct = await db.get(TradingAccount, order.account_id)
+                        if acct is not None:
+                            from packages.common.src.user_spread import account_quote
+                            bid, ask = await account_quote(db, acct.user_id, acct.account_group_id,
+                                                           order.instrument.symbol, bid, ask)
                         triggered = False
 
                         if order.order_type == OrderType.LIMIT:

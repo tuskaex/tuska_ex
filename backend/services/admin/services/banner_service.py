@@ -15,6 +15,7 @@ from packages.common.src.models import Banner
 from packages.common.src.admin_schemas import BannerIn, BannerOut
 from packages.common.src.path_safety import PathTraversalError, safe_join_under_base
 from dependencies import write_audit_log
+from packages.common.src.tenant_scope import admin_owner_id, owned_by
 
 
 logger = logging.getLogger("admin.banner_service")
@@ -121,9 +122,20 @@ async def upload_banner_image(file: UploadFile) -> dict:
     return {"url": f"{MEDIA_PATH_PREFIX}/{out_name}", "filename": out_name}
 
 
-async def list_banners(db: AsyncSession) -> dict:
+async def _owned_banner(db: AsyncSession, banner_id: UUID, admin) -> Banner:
+    banner = (await db.execute(select(Banner).where(
+        Banner.id == banner_id, owned_by(Banner.owner_admin_id, admin_owner_id(admin)),
+    ))).scalar_one_or_none()
+    if not banner:
+        raise HTTPException(status_code=404, detail="Banner not found")
+    return banner
+
+
+async def list_banners(db: AsyncSession, admin) -> dict:
     result = await db.execute(
-        select(Banner).order_by(Banner.priority.desc(), Banner.created_at.desc())
+        select(Banner)
+        .where(owned_by(Banner.owner_admin_id, admin_owner_id(admin)))
+        .order_by(Banner.priority.desc(), Banner.created_at.desc())
     )
     banners = result.scalars().all()
     return {
@@ -150,11 +162,13 @@ async def list_banners(db: AsyncSession) -> dict:
 
 async def create_banner(
     body: BannerIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
+    admin_id = admin.id
     banner = Banner(
+        owner_admin_id=admin_owner_id(admin),
         title=body.title,
         image_url=body.image_url,
         link_url=body.link_url,
@@ -181,14 +195,12 @@ async def create_banner(
 async def update_banner(
     banner_id: UUID,
     body: BannerIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(Banner).where(Banner.id == banner_id))
-    banner = result.scalar_one_or_none()
-    if not banner:
-        raise HTTPException(status_code=404, detail="Banner not found")
+    admin_id = admin.id
+    banner = await _owned_banner(db, banner_id, admin)
 
     old_values = {"title": banner.title, "is_active": banner.is_active}
     old_image = banner.image_url
@@ -219,14 +231,12 @@ async def update_banner(
 
 async def delete_banner(
     banner_id: UUID,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(Banner).where(Banner.id == banner_id))
-    banner = result.scalar_one_or_none()
-    if not banner:
-        raise HTTPException(status_code=404, detail="Banner not found")
+    admin_id = admin.id
+    banner = await _owned_banner(db, banner_id, admin)
 
     _unlink_uploaded_file(banner.image_url)
     await db.delete(banner)

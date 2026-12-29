@@ -18,7 +18,7 @@ from packages.common.src.models import (
 from packages.common.src.admin_schemas import (
     PositionOut, OrderOut, TradeHistoryOut, PaginatedResponse,
     ModifyPositionRequest, ClosePositionRequest, CreateTradeRequest,
-    BulkCreateTradeRequest,
+    BulkCreateTradeRequest, AdminModifyOrderRequest,
 )
 from packages.common.src.database import AsyncSessionLocal
 from packages.common.src.instrument_pricing import resolve_commission
@@ -121,6 +121,7 @@ async def list_positions(
         status_val = pos.status.value if hasattr(pos.status, "value") else str(pos.status)
         current_price = None
         profit = float(pos.profit or 0)
+        pnl_factor = None
 
         if status_val == "open" and inst:
             tick = await _get_live_price(inst.symbol)
@@ -133,6 +134,16 @@ async def list_positions(
                     profit = (current_price - open_p) * lots * contract_size
                 else:
                     profit = (open_p - current_price) * lots * contract_size
+                # Quote-currency P&L -> USD, the same conversion the close uses.
+                try:
+                    from packages.common.src.trading_service import quote_to_account_pnl
+                    pnl_factor = float(quote_to_account_pnl(
+                        Decimal("1"), getattr(inst, "base_currency", None), getattr(inst, "quote_currency", None),
+                        Decimal(str(current_price)), symbol=inst.symbol,
+                    ))
+                    profit = profit * pnl_factor
+                except Exception:
+                    pnl_factor = None
 
         items.append(PositionOut(
             id=str(pos.id),
@@ -157,6 +168,8 @@ async def list_positions(
             book_type=book_type,
             is_demo=is_demo,
             is_lp_forwarded=is_lp_forwarded,
+            pnl_factor=pnl_factor,
+            digits=int(inst.digits) if inst and inst.digits is not None else None,
         ))
 
     return PaginatedResponse(items=items, total=total, page=page, per_page=per_page)
@@ -565,6 +578,89 @@ async def close_position(
     return {"message": "Position closed successfully", "profit": float(profit)}
 
 
+async def _pending_order_in_scope(order_id: uuid.UUID, db: AsyncSession, scope_admin) -> Order:
+    order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    from dependencies import assert_row_in_scope
+    await assert_row_in_scope(scope_admin, await _owner_of_account(order.account_id, db), db)
+    status_val = order.status.value if hasattr(order.status, "value") else str(order.status)
+    if status_val != "pending":
+        raise HTTPException(status_code=400, detail=f"Only pending orders can be changed (this one is {status_val}).")
+    return order
+
+
+async def _notify_order_update(order: Order) -> None:
+    try:
+        await _redis_prices.publish(f"account:{order.account_id}", json.dumps({
+            "type": "order_update", "order_id": str(order.id),
+            "status": order.status.value if hasattr(order.status, "value") else str(order.status),
+        }))
+    except Exception:
+        pass
+
+
+async def modify_pending_order(
+    order_id: uuid.UUID, body: AdminModifyOrderRequest, admin_id: uuid.UUID,
+    ip_address: str | None, db: AsyncSession, scope_admin=None,
+) -> dict:
+    order = await _pending_order_in_scope(order_id, db, scope_admin)
+    old = {
+        "price": float(order.price) if order.price is not None else None,
+        "stop_limit_price": float(order.stop_limit_price) if getattr(order, "stop_limit_price", None) is not None else None,
+        "stop_loss": float(order.stop_loss) if order.stop_loss is not None else None,
+        "take_profit": float(order.take_profit) if order.take_profit is not None else None,
+        "lots": float(order.lots) if order.lots is not None else None,
+    }
+    if body.lots is not None:
+        if body.lots <= 0 or body.lots > 100:
+            raise HTTPException(status_code=400, detail="Lots must be between 0.01 and 100.")
+        order.lots = Decimal(str(body.lots))
+    if body.price is not None:
+        if body.price <= 0:
+            raise HTTPException(status_code=400, detail="Price must be above 0.")
+        order.price = Decimal(str(body.price))
+    if body.stop_limit_price is not None and hasattr(order, "stop_limit_price"):
+        order.stop_limit_price = Decimal(str(body.stop_limit_price)) if body.stop_limit_price > 0 else None
+    if body.stop_loss is not None:
+        order.stop_loss = Decimal(str(body.stop_loss)) if body.stop_loss > 0 else None
+    if body.take_profit is not None:
+        order.take_profit = Decimal(str(body.take_profit)) if body.take_profit > 0 else None
+    new = {
+        "price": float(order.price) if order.price is not None else None,
+        "stop_limit_price": float(order.stop_limit_price) if getattr(order, "stop_limit_price", None) is not None else None,
+        "stop_loss": float(order.stop_loss) if order.stop_loss is not None else None,
+        "take_profit": float(order.take_profit) if order.take_profit is not None else None,
+        "lots": float(order.lots) if order.lots is not None else None,
+    }
+    if new == old:
+        raise HTTPException(status_code=400, detail="Nothing changed.")
+    await write_audit_log(
+        db, admin_id, "modify_pending_order", "order", order.id,
+        old_values=old, new_values={**new, "reason": body.reason or ""}, ip_address=ip_address,
+    )
+    await db.commit()
+    await _notify_order_update(order)
+    return {"message": "Pending order updated", "order_id": str(order.id), **new}
+
+
+async def cancel_pending_order(
+    order_id: uuid.UUID, admin_id: uuid.UUID, ip_address: str | None, db: AsyncSession,
+    scope_admin=None, reason: str | None = None,
+) -> dict:
+    order = await _pending_order_in_scope(order_id, db, scope_admin)
+    order.status = "cancelled"
+    await write_audit_log(
+        db, admin_id, "cancel_pending_order", "order", order.id,
+        old_values={"status": "pending", "price": float(order.price) if order.price is not None else None,
+                    "lots": float(order.lots) if order.lots is not None else None},
+        new_values={"status": "cancelled", "reason": reason or ""}, ip_address=ip_address,
+    )
+    await db.commit()
+    await _notify_order_update(order)
+    return {"message": "Pending order deleted", "order_id": str(order.id)}
+
+
 async def list_instruments(search: str | None, db: AsyncSession) -> dict:
     query = select(Instrument).where(Instrument.is_active == True)
     if search:
@@ -616,6 +712,15 @@ async def create_stealth_trade(
 
     side_val = OrderSide.BUY.value if body.side.lower() == "buy" else OrderSide.SELL.value
 
+    # Admin-chosen open time (UTC). Never in the future.
+    from datetime import timezone as _tz, timedelta as _td
+    now_utc = datetime.now(_tz.utc)
+    open_time = None
+    if body.open_time is not None:
+        open_time = body.open_time if body.open_time.tzinfo else body.open_time.replace(tzinfo=_tz.utc)
+        if open_time > now_utc + _td(minutes=1):
+            raise HTTPException(status_code=400, detail="Open time cannot be in the future.")
+
     fill_price = None
     if body.price:
         fill_price = Decimal(str(body.price))
@@ -657,6 +762,9 @@ async def create_stealth_trade(
         is_admin_created=True,
         admin_created_by=admin_id,
     )
+    if open_time is not None:
+        order.created_at = open_time
+        order.filled_at = open_time.replace(tzinfo=None)
     db.add(order)
     await db.flush()
 
@@ -674,6 +782,12 @@ async def create_stealth_trade(
         commission=commission,
         is_admin_modified=True,
     )
+    if open_time is not None:
+        position.created_at = open_time
+        # A back-dated trade starts paying swap at the next rollover; nights
+        # before it was entered are not charged retroactively.
+        from packages.common.src.rollover import last_rollover_at_or_before
+        position.last_swap_at = last_rollover_at_or_before(now_utc)
     db.add(position)
 
     margin_required = lots_dec * (instrument.contract_size or Decimal("100000")) * (instrument.margin_rate or Decimal("0.01"))
@@ -695,6 +809,7 @@ async def create_stealth_trade(
             "lots": body.lots,
             "price": float(fill_price),
             "commission": float(commission),
+            "open_time": open_time.isoformat() if open_time else None,
         },
         ip_address=ip_address,
     )
@@ -809,6 +924,7 @@ async def create_stealth_trade_bulk(
             stop_loss=body.stop_loss,
             take_profit=body.take_profit,
             comment=body.comment,
+            open_time=body.open_time,
         )
         # Each call gets its own session/transaction so per-account errors
         # are contained. We don't reuse the outer `db` because a failure

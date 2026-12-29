@@ -327,6 +327,8 @@ export interface SubAdmin {
   /** False when neither a logo nor a brand name is set, so their site would
    *  render a letter tile. Assigning a domain does not move a brand. */
   has_brand?: boolean;
+  /** Their public website switched on (needed for website + trade subdomain). */
+  website_enabled?: boolean;
   brand_name?: string | null;
   logo_url?: string | null;
   /** Theme colour `#RRGGBB`; null means the platform blue. */
@@ -350,6 +352,16 @@ export interface TenantBranding {
   /** Theme colour `#RRGGBB`; null means the platform blue. */
   brand_color?: string | null;
   admin_color?: string | null;
+  /** Their public website on their domain; off = the domain opens login. */
+  website_enabled?: boolean;
+  company_legal_name?: string | null;
+  company_address?: string | null;
+  website_headline?: string | null;
+  website_subheadline?: string | null;
+  website_about?: string | null;
+  /** light | dark | bold | minimal | soft | corporate; null = automatic. */
+  website_template?: string | null;
+  website_seed?: number | null;
   smtp_host: string | null;
   smtp_port: number | null;
   smtp_user: string | null;
@@ -375,6 +387,8 @@ export interface SubAdminDomain {
   platform_ip: string;
   dns_records: { type: string; host: string; value: string }[];
   app_url: string | null;
+  /** The broker's website on the apex, when it is apart from the client area. */
+  site_url?: string | null;
   admin_url: string | null;
 }
 
@@ -463,6 +477,8 @@ export interface DomainState {
   platform_ip: string;
   dns_records: DnsRecord[];
   app_url: string | null;
+  /** The broker's website on the apex, when it is apart from the client area. */
+  site_url?: string | null;
   admin_url: string | null;
   /** Present on connect/verify responses only. */
   dns_check?: { platform_ip: string; all_matched: boolean; records: DnsLookup[] };

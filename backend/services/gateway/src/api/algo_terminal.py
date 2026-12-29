@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from packages.common.src.auth import _get_user_status
+from packages.common.src.auth import _get_user_status, mark_presence
 from packages.common.src.database import get_db
 from packages.common.src.models import AlgoApiKey, Order, Position, TradingAccount
 from packages.common.src.rate_limit import client_ip_for_inet, rate_limit_http
@@ -71,6 +71,7 @@ class KeySession:
 
 
 async def key_session(
+    request: Request,
     x_api_key: str = Header(default="", alias="X-Api-Key"),
     x_api_secret: str = Header(default="", alias="X-Api-Secret"),
     db: AsyncSession = Depends(get_db),
@@ -90,6 +91,8 @@ async def key_session(
         raise HTTPException(status_code=403, detail="Account is disabled")
     key.last_used_at = datetime.now(timezone.utc)
     await db.commit()
+    # Desktop terminal users show in the admin's Online users page too.
+    await mark_presence(account.user_id, request, "desktop", account.account_number)
     return KeySession(key, account)
 
 

@@ -47,6 +47,7 @@ def hostnames_for(
     domain: str,
     app_subdomain: str | None,
     admin_subdomain: str | None,
+    website: bool = False,
 ) -> list[str]:
     """Every hostname we answer on for one tenant.
 
@@ -56,13 +57,18 @@ def hostnames_for(
     reports that one of their hosts 403s and the other does not.
 
     Apex mode serves the apex and www; subdomain mode serves only the labelled
-    host, leaving the apex to whatever the tenant hosts themselves.
+    host, leaving the apex to whatever the tenant hosts themselves — unless the
+    broker's website is switched on (`website`): then the apex and www serve
+    that website and the labelled host (trade.broker.com) the client area.
+    The app host stays first: callers use hosts[0] as the client-area URL.
     """
     domain = (domain or "").strip().lower().rstrip(".")
     if not domain:
         return []
     app_label = (app_subdomain or "").strip().lower().strip(".")
     hosts = [f"{app_label}.{domain}"] if app_label else [domain, f"www.{domain}"]
+    if app_label and website:
+        hosts += [domain, f"www.{domain}"]
     admin_label = (admin_subdomain or "").strip().lower().strip(".")
     if admin_label:
         admin_host = f"{admin_label}.{domain}"
@@ -107,6 +113,7 @@ async def refresh(force: bool = False) -> None:
                             User.custom_domain,
                             User.app_subdomain,
                             User.admin_subdomain,
+                            User.website_enabled,
                         ).where(
                             User.custom_domain.isnot(None),
                             User.custom_domain_status == "READY",
@@ -115,11 +122,11 @@ async def refresh(force: bool = False) -> None:
                     )
                 ).all()
             fresh: dict[str, str] = {}
-            for domain, app_sub, admin_sub in rows:
+            for domain, app_sub, admin_sub, website in rows:
                 apex = (domain or "").strip().lower()
                 if not apex:
                     continue
-                for host in hostnames_for(apex, app_sub, admin_sub):
+                for host in hostnames_for(apex, app_sub, admin_sub, bool(website)):
                     fresh[host] = apex
             _snapshot = fresh
             _fetched_at = time.monotonic()

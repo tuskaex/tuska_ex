@@ -26,7 +26,7 @@ const newKey = () => `row_${Date.now().toString(36)}_${Math.random().toString(36
 const CHARGE_TYPES = [
   { value: 'commission_per_lot', label: 'Per Lot ($)' },
   { value: 'commission_per_trade', label: 'Per Trade ($)' },
-  { value: 'spread_percentage', label: 'Spread %' },
+  { value: 'spread_percentage', label: '% of trade value' },
 ];
 
 export default function ChargesPage() {

@@ -93,6 +93,7 @@ class AccountTypeOut(BaseModel):
     is_demo: bool
     is_active: bool
     created_at: Optional[datetime] = None
+    accounts_count: int = 0
 
     class Config:
         from_attributes = True
@@ -114,6 +115,7 @@ class TradingAccountOut(BaseModel):
     is_demo: bool
     is_active: bool
     created_at: Optional[datetime] = None
+    account_type: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -179,6 +181,11 @@ class PositionOut(BaseModel):
     # per-symbol hardcoded fallback that produced 100× mismatches on
     # silver (XAGUSD: hardcoded 50 vs DB 5000).
     contract_size: Optional[float] = None
+    # Multiply a P&L in the instrument's quote currency by this to get USD
+    # (1 for xxxUSD; 1/price for USDxxx; cross rate otherwise). The trades
+    # page applies it to its live tick P&L so JPY/CHF/... rows show dollars.
+    pnl_factor: Optional[float] = None
+    digits: Optional[int] = None
 
     class Config:
         from_attributes = True
@@ -267,6 +274,18 @@ class CreateTradeRequest(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     comment: Optional[str] = None
+    # Admin-chosen open time (UTC). Empty = now. Must not be in the future.
+    open_time: Optional[datetime] = None
+
+
+class AdminModifyOrderRequest(BaseModel):
+    """Edit a client's pending order. 0 for stop_loss / take_profit clears it."""
+    price: Optional[float] = None
+    stop_limit_price: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
+    lots: Optional[float] = None
+    reason: Optional[str] = None
 
 
 class BulkCreateTradeRequest(BaseModel):
@@ -286,6 +305,7 @@ class BulkCreateTradeRequest(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     comment: Optional[str] = None
+    open_time: Optional[datetime] = None
 
 
 class DepositOut(BaseModel):
@@ -436,7 +456,7 @@ class SwapConfigIn(BaseModel):
     account_group_id: Optional[str] = None
     swap_long: float = 0
     swap_short: float = 0
-    triple_swap_day: int = 3
+    triple_swap_day: int = 2  # Wednesday (0 = Monday), MT4's default
     swap_free: bool = False
     is_enabled: bool = True
 
@@ -502,6 +522,10 @@ class IBProfileOut(BaseModel):
     user_email: Optional[str] = None
     user_name: Optional[str] = None
     referral_count: int = 0
+    # The IB's own per-lot rate (custom > plan > default plan) and its parent.
+    effective_rate_per_lot: Optional[float] = None
+    parent_name: Optional[str] = None
+    parent_referral_code: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -547,11 +571,18 @@ class IBCommissionPlanIn(BaseModel):
 class MLMConfigOut(BaseModel):
     mlm_levels: int = 5
     mlm_distribution: list = []
+    # "percentage": split the referring IB's rate by mlm_distribution.
+    # "difference": each IB has its own rate; parents earn the gap.
+    commission_mode: str = "percentage"
+    # True: an IB also earns commission on its own trades (as its own level 1).
+    self_commission: bool = False
 
 
 class MLMConfigIn(BaseModel):
     mlm_levels: int
     mlm_distribution: list
+    commission_mode: Optional[str] = None
+    self_commission: Optional[bool] = None
 
 
 class MasterAccountOut(BaseModel):
@@ -816,6 +847,17 @@ class UpdateBrandingRequest(BaseModel):
     brand_color: Optional[str] = None
     # Admin panel accent; same format and clearing rule.
     admin_color: Optional[str] = None
+    # Their public website (tenants only). None = leave alone.
+    website_enabled: Optional[bool] = None
+    company_legal_name: Optional[str] = Field(default=None, max_length=200)
+    company_address: Optional[str] = Field(default=None, max_length=1000)
+    website_headline: Optional[str] = Field(default=None, max_length=120)
+    website_subheadline: Optional[str] = Field(default=None, max_length=300)
+    website_about: Optional[str] = Field(default=None, max_length=3000)
+    # '' = automatic; otherwise light | dark | bold | minimal | soft | corporate.
+    website_template: Optional[str] = Field(default=None, max_length=20)
+    # True = move the broker to the next unused variant number (new content mix).
+    website_reshuffle: Optional[bool] = None
 
 
 class ConnectDomainRequest(BaseModel):

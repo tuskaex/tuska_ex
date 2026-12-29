@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { adminApi, getAdminApiBase } from '@/lib/api';
 import toast from 'react-hot-toast';
 import { downloadReportPdf, fmtMoney, fmtWhen } from '@/lib/pdf';
+import { usePermission } from '@/hooks/usePermission';
 import {
   ArrowDownCircle,
   ArrowUpCircle,
@@ -241,6 +242,47 @@ export default function DepositsPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [actionModal, setActionModal] = useState<ActionModal | null>(null);
+  // ── Edit / delete a deposit or withdrawal (balance follows) ──
+  const { can } = usePermission();
+  type FinRow = { kind: 'deposit' | 'withdrawal'; id: string; userName: string; amount: number; status: string };
+  const [finEdit, setFinEdit] = useState<FinRow | null>(null);
+  const [finDelete, setFinDelete] = useState<FinRow | null>(null);
+  const [finAmount, setFinAmount] = useState('');
+  const [finReason, setFinReason] = useState('');
+  const [finBusy, setFinBusy] = useState(false);
+  const openFinEdit = (kind: FinRow['kind'], id: string, userName: string, amount: number, status: string) => {
+    setFinEdit({ kind, id, userName, amount, status }); setFinAmount(String(amount)); setFinReason('');
+  };
+  const finReload = () => { if (activeTab === 'deposits') fetchDeposits(); else fetchWithdrawals(); };
+  const submitFinEdit = async () => {
+    if (!finEdit) return;
+    const amt = parseFloat(finAmount);
+    if (!(amt > 0)) { toast.error('Enter an amount above 0'); return; }
+    setFinBusy(true);
+    try {
+      const r = await adminApi.put<{ balance_change?: { where: string; balance_after: number } | null }>(
+        `/finance/${finEdit.kind}s/${finEdit.id}`, { amount: amt, reason: finReason || null });
+      toast.success(r.balance_change ? `Updated — ${r.balance_change.where} balance now $${r.balance_change.balance_after.toFixed(2)}` : 'Updated');
+      setFinEdit(null); finReload();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Update failed');
+    } finally {
+      setFinBusy(false);
+    }
+  };
+  const submitFinDelete = async () => {
+    if (!finDelete) return;
+    setFinBusy(true);
+    try {
+      await adminApi.delete(`/finance/${finDelete.kind}s/${finDelete.id}${finReason ? `?reason=${encodeURIComponent(finReason)}` : ''}`);
+      toast.success(`${finDelete.kind === 'deposit' ? 'Deposit' : 'Withdrawal'} deleted`);
+      setFinDelete(null); setFinReason(''); finReload();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Delete failed');
+    } finally {
+      setFinBusy(false);
+    }
+  };
   // Set-payment-link modal for local-banking deposits. Separate from the
   // approve/reject modal so the form fields don't have to coexist.
   const [linkModal, setLinkModal] = useState<{ id: string; userName: string; amount: number } | null>(null);
@@ -736,6 +778,14 @@ export default function DepositsPage() {
                                   </button>
                                 </div>
                               )}
+                              {can('deposits.edit') && (
+                                <div className="flex items-center justify-end gap-1 mt-1">
+                                  <button type="button" onClick={() => openFinEdit('deposit', d.id, d.user_name, d.amount, d.status)}
+                                    className="px-2 py-0.5 rounded text-xxs font-medium text-text-secondary border border-border-primary hover:bg-bg-hover">Edit</button>
+                                  <button type="button" onClick={() => setFinDelete({ kind: 'deposit', id: d.id, userName: d.user_name, amount: d.amount, status: d.status })}
+                                    className="px-2 py-0.5 rounded text-xxs font-medium text-danger border border-danger/30 hover:bg-danger/10">Delete</button>
+                                </div>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -912,6 +962,14 @@ export default function DepositsPage() {
                                 >
                                   Mark Paid
                                 </button>
+                              )}
+                              {can('withdrawals.edit') && (
+                                <div className="flex items-center justify-end gap-1 mt-1">
+                                  <button type="button" onClick={() => openFinEdit('withdrawal', w.id, w.user_name, w.amount, w.status)}
+                                    className="px-2 py-0.5 rounded text-xxs font-medium text-text-secondary border border-border-primary hover:bg-bg-hover">Edit</button>
+                                  <button type="button" onClick={() => setFinDelete({ kind: 'withdrawal', id: w.id, userName: w.user_name, amount: w.amount, status: w.status })}
+                                    className="px-2 py-0.5 rounded text-xxs font-medium text-danger border border-danger/30 hover:bg-danger/10">Delete</button>
+                                </div>
                               )}
                             </td>
                           </tr>
@@ -1243,6 +1301,49 @@ export default function DepositsPage() {
           </div>
         </div>
       )}
+
+      {(finEdit || finDelete) && (() => {
+        const row = (finEdit || finDelete)!;
+        const isDel = !!finDelete;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center animate-fade-in p-4">
+            <div className="absolute inset-0 bg-bg-base/75 backdrop-blur-sm" onClick={() => { setFinEdit(null); setFinDelete(null); }} />
+            <div className="relative bg-bg-secondary border border-border-primary rounded-xl shadow-modal w-full max-w-md p-5 space-y-4">
+              <h3 className="text-base font-bold text-text-primary">
+                {isDel ? 'Delete' : 'Edit'} {row.kind} — {row.userName}
+              </h3>
+              <p className="text-xs text-text-tertiary">
+                Current amount ${row.amount.toFixed(2)} · status {row.status}.{' '}
+                {isDel
+                  ? `If this ${row.kind} already moved money, that money is ${row.kind === 'deposit' ? 'taken back from' : 'given back to'} the same account or wallet.`
+                  : 'If this record already moved money, the balance moves by the difference; otherwise only the record changes.'}
+                {' '}Saved in the audit log.
+              </p>
+              {!isDel && (
+                <div>
+                  <label className="block text-xxs text-text-tertiary mb-1">New amount (USD)</label>
+                  <input type="number" step="any" min="0" value={finAmount} onChange={(e) => setFinAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent" />
+                </div>
+              )}
+              <div>
+                <label className="block text-xxs text-text-tertiary mb-1">Reason</label>
+                <input value={finReason} onChange={(e) => setFinReason(e.target.value)} placeholder="Optional — saved in the audit log"
+                  className="w-full px-3 py-2 text-sm bg-bg-input border border-border-primary rounded-md placeholder:text-text-tertiary focus:border-accent" />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => { setFinEdit(null); setFinDelete(null); }}
+                  className="px-3 py-1.5 rounded-md text-xs font-medium text-text-secondary border border-border-primary hover:bg-bg-hover">Cancel</button>
+                <button type="button" onClick={isDel ? submitFinDelete : submitFinEdit} disabled={finBusy}
+                  className={cn('px-3 py-1.5 rounded-md text-xs font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-50',
+                    isDel ? 'bg-danger hover:bg-sell-light' : 'bg-accent hover:bg-accent-dark')}>
+                  {finBusy && <Loader2 size={12} className="animate-spin" />}{isDel ? 'Delete' : 'Save'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </>
   );

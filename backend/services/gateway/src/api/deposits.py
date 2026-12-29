@@ -51,7 +51,7 @@ async def fetch_deposit_bank_details(
                 amount = Decimal(str(raw))
         except Exception:
             amount = None
-    return await wallet_service.get_deposit_bank_details(amount=amount, db=db)
+    return await wallet_service.get_deposit_bank_details(amount=amount, db=db, user_id=current_user["user_id"])
 
 
 @router.post("/deposit", status_code=201, dependencies=[Depends(require_client_feature("deposits"))])

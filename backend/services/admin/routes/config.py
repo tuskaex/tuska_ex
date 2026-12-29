@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.src.database import get_db
-from dependencies import require_platform_permission
+from dependencies import require_permission
+from packages.common.src.tenant_scope import admin_owner_id
 from packages.common.src.models import User
 from packages.common.src.admin_schemas import BulkChargeUpdate, BulkSpreadUpdate, BulkSwapUpdate
 from services import config_service
@@ -14,7 +15,7 @@ router = APIRouter(prefix="/config", tags=["Configuration"])
 
 @router.get("/instruments")
 async def list_config_instruments(
-    admin: User = Depends(require_platform_permission("config.view")),
+    admin: User = Depends(require_permission("config.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
     search: str | None = Query(None),
     segment: str | None = Query(None),
@@ -22,6 +23,7 @@ async def list_config_instruments(
 ):
     return await config_service.list_config_instruments(
         db=db, search=search, segment=segment, include_inactive=include_inactive,
+        owner=admin_owner_id(admin),
     )
 
 
@@ -30,74 +32,78 @@ async def update_instrument_config(
     instrument_id: uuid.UUID,
     body: dict,
     request: Request,
-    admin: User = Depends(require_platform_permission("config.update")),
+    admin: User = Depends(require_permission("config.update", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
     """Save charge, spread, swap, price impact (instrument_configs + engine sync)."""
     return await config_service.update_instrument_config(
         instrument_id=instrument_id, body=body, admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,
+        owner=admin_owner_id(admin),
     )
 
 
 @router.get("/charges")
 async def list_charges(
-    admin: User = Depends(require_platform_permission("config.view")),
+    admin: User = Depends(require_permission("config.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await config_service.list_charges(db=db)
+    return await config_service.list_charges(db=db, owner=admin_owner_id(admin))
 
 
 @router.put("/charges")
 async def update_charges(
     body: BulkChargeUpdate,
     request: Request,
-    admin: User = Depends(require_platform_permission("config.update")),
+    admin: User = Depends(require_permission("config.update", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
     return await config_service.update_charges(
         body=body, admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,
+        owner=admin_owner_id(admin),
     )
 
 
 @router.get("/spreads")
 async def list_spreads(
-    admin: User = Depends(require_platform_permission("config.view")),
+    admin: User = Depends(require_permission("config.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await config_service.list_spreads(db=db)
+    return await config_service.list_spreads(db=db, owner=admin_owner_id(admin))
 
 
 @router.put("/spreads")
 async def update_spreads(
     body: BulkSpreadUpdate,
     request: Request,
-    admin: User = Depends(require_platform_permission("config.update")),
+    admin: User = Depends(require_permission("config.update", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
     return await config_service.update_spreads(
         body=body, admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,
+        owner=admin_owner_id(admin),
     )
 
 
 @router.get("/swaps")
 async def list_swaps(
-    admin: User = Depends(require_platform_permission("config.view")),
+    admin: User = Depends(require_permission("config.view", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await config_service.list_swaps(db=db)
+    return await config_service.list_swaps(db=db, owner=admin_owner_id(admin))
 
 
 @router.put("/swaps")
 async def update_swaps(
     body: BulkSwapUpdate,
     request: Request,
-    admin: User = Depends(require_platform_permission("config.update")),
+    admin: User = Depends(require_permission("config.update", tenant_safe=True)),
     db: AsyncSession = Depends(get_db),
 ):
     return await config_service.update_swaps(
         body=body, admin_id=admin.id,
         ip_address=request.client.host if request.client else None, db=db,
+        owner=admin_owner_id(admin),
     )

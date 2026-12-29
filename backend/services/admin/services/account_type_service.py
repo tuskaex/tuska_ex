@@ -1,6 +1,7 @@
 """Admin Account Type Service — CRUD for account groups."""
 import uuid
 
+from packages.common.src.tenant_scope import admin_owner_id, owned_by
 from fastapi import HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,9 +11,30 @@ from packages.common.src.admin_schemas import AccountTypeIn, AccountTypeOut
 from dependencies import write_audit_log
 
 
-async def list_account_types(db: AsyncSession) -> dict:
-    result = await db.execute(select(AccountGroup).order_by(AccountGroup.name))
+async def _owned_group(db: AsyncSession, group_id: uuid.UUID, admin) -> AccountGroup:
+    g = (await db.execute(select(AccountGroup).where(
+        AccountGroup.id == group_id, owned_by(AccountGroup.owner_admin_id, admin_owner_id(admin)),
+    ))).scalar_one_or_none()
+    if not g:
+        raise HTTPException(status_code=404, detail="Account type not found")
+    return g
+
+
+async def list_account_types(db: AsyncSession, admin) -> dict:
+    result = await db.execute(
+        select(AccountGroup)
+        .where(owned_by(AccountGroup.owner_admin_id, admin_owner_id(admin)))
+        .order_by(AccountGroup.name)
+    )
     rows = result.scalars().all()
+    # The caller's own clients only (platform pool, or this sub-broker's).
+    from packages.common.src.models import User
+    counts = dict((await db.execute(
+        select(TradingAccount.account_group_id, func.count(TradingAccount.id))
+        .join(User, User.id == TradingAccount.user_id)
+        .where(owned_by(User.assigned_admin_id, admin_owner_id(admin)))
+        .group_by(TradingAccount.account_group_id)
+    )).all())
     return {
         "items": [
             AccountTypeOut(
@@ -27,6 +49,7 @@ async def list_account_types(db: AsyncSession) -> dict:
                 is_demo=bool(g.is_demo),
                 is_active=bool(g.is_active),
                 created_at=g.created_at,
+                accounts_count=int(counts.get(g.id, 0)),
             )
             for g in rows
         ]
@@ -35,11 +58,13 @@ async def list_account_types(db: AsyncSession) -> dict:
 
 async def create_account_type(
     body: AccountTypeIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
+    admin_id = admin.id
     g = AccountGroup(
+        owner_admin_id=admin_owner_id(admin),
         name=body.name.strip(),
         description=body.description,
         leverage_default=body.leverage_default,
@@ -64,14 +89,12 @@ async def create_account_type(
 async def update_account_type(
     group_id: uuid.UUID,
     body: AccountTypeIn,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(AccountGroup).where(AccountGroup.id == group_id))
-    g = result.scalar_one_or_none()
-    if not g:
-        raise HTTPException(status_code=404, detail="Account type not found")
+    admin_id = admin.id
+    g = await _owned_group(db, group_id, admin)
 
     g.name = body.name.strip()
     g.description = body.description
@@ -94,14 +117,12 @@ async def update_account_type(
 
 async def deactivate_account_type(
     group_id: uuid.UUID,
-    admin_id: uuid.UUID,
+    admin,
     ip_address: str | None,
     db: AsyncSession,
 ) -> dict:
-    result = await db.execute(select(AccountGroup).where(AccountGroup.id == group_id))
-    g = result.scalar_one_or_none()
-    if not g:
-        raise HTTPException(status_code=404, detail="Account type not found")
+    admin_id = admin.id
+    g = await _owned_group(db, group_id, admin)
 
     cnt_q = await db.execute(
         select(func.count()).select_from(TradingAccount).where(TradingAccount.account_group_id == group_id)

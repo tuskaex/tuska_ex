@@ -34,7 +34,7 @@ export default function CreateTradePage() {
   const [accountId, setAccountId] = useState('');
   const [symbol, setSymbol] = useState('');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
-  const [orderType, setOrderType] = useState('market');
+  const [openTime, setOpenTime] = useState('');
   const [lots, setLots] = useState('');
   const [price, setPrice] = useState('');
   const [sl, setSl] = useState('');
@@ -77,7 +77,12 @@ export default function CreateTradePage() {
     if (!accountId) return 'Select or enter an account';
     if (!symbol.trim()) return 'Enter a symbol';
     if (!lots || parseFloat(lots) <= 0) return 'Enter valid lots';
-    if (orderType !== 'market' && (!price || parseFloat(price) <= 0)) return 'Price is required for non-market orders';
+    if (price && parseFloat(price) <= 0) return 'Price must be above 0';
+    if (openTime) {
+      const t = new Date(openTime);
+      if (isNaN(t.getTime())) return 'Invalid open time';
+      if (t.getTime() > Date.now() + 60000) return 'Open time cannot be in the future';
+    }
     if (!reason.trim()) return 'Reason is required';
     return null;
   };
@@ -96,13 +101,13 @@ export default function CreateTradePage() {
         account_id: accountId,
         symbol: symbol.toUpperCase().trim(),
         side,
-        type: orderType,
         lots: parseFloat(lots),
-        reason: reason.trim(),
+        comment: reason.trim(),
       };
       if (price) body.price = parseFloat(price);
-      if (sl) body.sl = parseFloat(sl);
-      if (tp) body.tp = parseFloat(tp);
+      if (sl) body.stop_loss = parseFloat(sl);
+      if (tp) body.take_profit = parseFloat(tp);
+      if (openTime) body.open_time = new Date(openTime).toISOString();
 
       await adminApi.post('/trades/create', body);
       toast.success('Trade created successfully');
@@ -228,26 +233,21 @@ export default function CreateTradePage() {
             </div>
           </div>
 
-          {/* Order Type */}
-          <div>
-            <label className="block text-xxs text-text-tertiary mb-1.5 uppercase tracking-wide">Order Type <span className="text-danger">*</span></label>
-            <div className="grid grid-cols-3 gap-2">
-              {['market', 'limit', 'stop'].map(t => (
-                <button key={t} onClick={() => setOrderType(t)} className={cn(
-                  'py-2.5 rounded-md text-xs font-medium border transition-fast capitalize',
-                  orderType === t ? 'bg-accent/15 text-accent border-accent/30' : 'bg-bg-input text-text-secondary border-border-primary hover:border-border-secondary',
-                )}>{t}</button>
-              ))}
+          {/* Open price + open time */}
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xxs text-text-tertiary mb-1.5 uppercase tracking-wide">Open price</label>
+              <input type="number" step="any" value={price} onChange={e => setPrice(e.target.value)} placeholder="Empty = live price" className="w-full px-3 py-2.5 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums placeholder:text-text-tertiary focus:border-accent transition-fast" />
+            </div>
+            <div>
+              <label className="block text-xxs text-text-tertiary mb-1.5 uppercase tracking-wide">Open time (your local time)</label>
+              <input type="datetime-local" step={1} value={openTime} onChange={e => setOpenTime(e.target.value)} className="w-full px-3 py-2.5 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent transition-fast" />
             </div>
           </div>
-
-          {/* Price (for limit/stop) */}
-          {orderType !== 'market' && (
-            <div>
-              <label className="block text-xxs text-text-tertiary mb-1.5 uppercase tracking-wide">Price <span className="text-danger">*</span></label>
-              <input type="number" step="any" value={price} onChange={e => setPrice(e.target.value)} placeholder="0.00000" className="w-full px-3 py-2.5 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums placeholder:text-text-tertiary focus:border-accent transition-fast" />
-            </div>
-          )}
+          <p className="-mt-2 text-xxs text-text-tertiary">
+            The trade opens immediately as a position at this price and time (empty = live price, now). Its profit or loss
+            then runs automatically from the live price; swap starts from the next rollover.
+          </p>
 
           {/* SL / TP */}
           <div className="grid grid-cols-2 gap-4">
@@ -303,19 +303,17 @@ export default function CreateTradePage() {
                 <span className={cn('font-medium', side === 'buy' ? 'text-buy' : 'text-sell')}>{side.toUpperCase()}</span>
               </div>
               <div className="flex justify-between text-xs">
-                <span className="text-text-tertiary">Type</span>
-                <span className="text-text-primary capitalize">{orderType}</span>
-              </div>
-              <div className="flex justify-between text-xs">
                 <span className="text-text-tertiary">Lots</span>
                 <span className="text-text-primary font-mono tabular-nums">{lots}</span>
               </div>
-              {price && orderType !== 'market' && (
-                <div className="flex justify-between text-xs">
-                  <span className="text-text-tertiary">Price</span>
-                  <span className="text-text-primary font-mono tabular-nums">{price}</span>
-                </div>
-              )}
+              <div className="flex justify-between text-xs">
+                <span className="text-text-tertiary">Open price</span>
+                <span className="text-text-primary font-mono tabular-nums">{price || 'Live price'}</span>
+              </div>
+              <div className="flex justify-between text-xs">
+                <span className="text-text-tertiary">Open time</span>
+                <span className="text-text-primary font-mono tabular-nums">{openTime ? new Date(openTime).toLocaleString() : 'Now'}</span>
+              </div>
               {sl && <div className="flex justify-between text-xs"><span className="text-text-tertiary">SL</span><span className="text-text-primary font-mono tabular-nums">{sl}</span></div>}
               {tp && <div className="flex justify-between text-xs"><span className="text-text-tertiary">TP</span><span className="text-text-primary font-mono tabular-nums">{tp}</span></div>}
             </div>

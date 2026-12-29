@@ -4,6 +4,9 @@ Powers the Settings → Deposit Wallets page where an admin pastes the
 real BTC/ETH/BSC/Tron addresses the platform receives USDT to. The
 chain_verifier_engine (in the gateway) reads from the same table to
 know what address every deposit must match.
+
+A sub-broker manages their own addresses (owner_admin_id = them); their
+clients deposit there once they have one, the platform's until then.
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.src.models import AdminDepositWallet
+from packages.common.src.tenant_scope import owned_by
 from dependencies import write_audit_log
 
 logger = logging.getLogger("admin.deposit_wallet")
@@ -62,9 +66,11 @@ def _row_to_dict(row: AdminDepositWallet) -> dict:
     }
 
 
-async def list_wallets(db: AsyncSession) -> list[dict]:
+async def list_wallets(db: AsyncSession, owner: uuid.UUID | None = None) -> list[dict]:
     rows = (await db.execute(
-        select(AdminDepositWallet).order_by(AdminDepositWallet.network.asc())
+        select(AdminDepositWallet)
+        .where(owned_by(AdminDepositWallet.owner_admin_id, owner))
+        .order_by(AdminDepositWallet.network.asc())
     )).scalars().all()
     return [_row_to_dict(r) for r in rows]
 
@@ -72,6 +78,7 @@ async def list_wallets(db: AsyncSession) -> list[dict]:
 async def upsert_wallet(
     db: AsyncSession, admin_id: uuid.UUID, ip_address: str | None,
     network: str, address: str, min_confirmations: int,
+    owner: uuid.UUID | None = None,
 ) -> dict:
     """Set or replace the active deposit wallet for a chain.
 
@@ -85,13 +92,14 @@ async def upsert_wallet(
     if min_confirmations is None or int(min_confirmations) < 1:
         raise HTTPException(status_code=400, detail="min_confirmations must be >= 1")
 
-    # Deactivate any current active for (net, USDT) — partial unique index
-    # only allows one is_active=true per (network, asset).
+    # Deactivate the caller's current active for (net, USDT) — partial unique
+    # index allows one is_active=true per (owner, network, asset).
     existing = (await db.execute(
         select(AdminDepositWallet).where(
             AdminDepositWallet.network == net,
             AdminDepositWallet.asset == "USDT",
             AdminDepositWallet.is_active == True,  # noqa: E712
+            owned_by(AdminDepositWallet.owner_admin_id, owner),
         )
     )).scalars().all()
     for prior in existing:
@@ -104,6 +112,7 @@ async def upsert_wallet(
         address=address.strip(),
         min_confirmations=int(min_confirmations),
         is_active=True,
+        owner_admin_id=owner,
     )
     db.add(new_row)
     await db.flush()

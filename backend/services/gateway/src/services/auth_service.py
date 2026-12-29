@@ -33,7 +33,7 @@ DEMO_STARTING_BALANCE = Decimal("10000")
 # Was repeated as a literal in four places (login, Google OAuth, refresh, and the
 # onboarding-completeness check); adding 'sub_admin' to three of four would have
 # left one door open, so it is defined once here.
-STAFF_ROLES = ("admin", "super_admin", "employee", "manager", "support", "sub_admin")
+STAFF_ROLES = ("admin", "super_admin", "employee", "manager", "support", "sub_admin", "tenant_staff")
 
 _rate_buckets: dict[str, list[float]] = {}
 
@@ -497,7 +497,9 @@ async def register_user(
         raise AuthServiceError(
             "Platform is under maintenance. Registrations are temporarily disabled.", 503
         )
-    if not await get_bool_setting("allow_new_registrations", True):
+    from .tenant_resolver import resolve_signup_owner as _rso
+    _signup_owner, _o, _c = await _rso(referral_code=referral_code, request=request, db=db)
+    if not await get_bool_setting("allow_new_registrations", True, owner_id=_signup_owner):
         raise AuthServiceError("New registrations are currently disabled", 403)
 
     existing = await db.execute(
@@ -722,8 +724,8 @@ async def _ensure_shared_demo_user(db: AsyncSession) -> User:
     # Demo users get a demo account only — no Standard/real account is
     # provisioned. Previously we created both, which surfaced a $0 real
     # account in the picker for everyone who clicked "Try with demo".
-    demo_group = await db.execute(select(AccountGroup).where(AccountGroup.name == "Demo").limit(1))
-    dg = demo_group.scalars().first()
+    from packages.common.src.account_groups import default_group
+    dg = await default_group(db, user.assigned_admin_id, is_demo=True, name="Demo")
     db.add(TradingAccount(
         user_id=user.id, account_group_id=dg.id if dg else None,
         account_number=generate_account_number(),
@@ -745,8 +747,8 @@ async def _ensure_demo_trading_account(db: AsyncSession, user: User) -> None:
     )
     if q.scalars().first() is not None:
         return
-    demo_group = await db.execute(select(AccountGroup).where(AccountGroup.name == "Demo").limit(1))
-    dg = demo_group.scalars().first()
+    from packages.common.src.account_groups import default_group
+    dg = await default_group(db, user.assigned_admin_id, is_demo=True, name="Demo")
     db.add(TradingAccount(
         user_id=user.id, account_group_id=dg.id if dg else None,
         account_number=generate_account_number(),

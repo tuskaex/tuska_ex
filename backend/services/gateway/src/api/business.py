@@ -1,5 +1,8 @@
 """IB / Sub-Broker Business API — Referrals, commissions, MLM tree."""
-from fastapi import APIRouter, Depends, Query
+from decimal import Decimal
+from uuid import UUID
+
+from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.src.database import get_db
@@ -47,6 +50,26 @@ async def ib_dashboard(
     db: AsyncSession = Depends(get_db),
 ):
     return await business_service.ib_dashboard(user_id=current_user["user_id"], db=db)
+
+
+@router.get("/ib/sub-ibs")
+async def ib_sub_ibs(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await business_service.ib_sub_ibs(user_id=current_user["user_id"], db=db)
+
+
+@router.put("/ib/sub-ibs/{sub_ib_id}/rate", dependencies=[Depends(require_client_feature("ib_program"))])
+async def set_sub_ib_rate(
+    sub_ib_id: UUID,
+    rate_per_lot: Decimal = Body(..., embed=True, gt=0, le=10000),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await business_service.set_sub_ib_rate(
+        user_id=current_user["user_id"], sub_ib_id=sub_ib_id, rate_per_lot=rate_per_lot, db=db,
+    )
 
 
 @router.get("/ib/referrals")

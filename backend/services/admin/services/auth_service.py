@@ -59,17 +59,23 @@ async def _assert_panel_matches_host(admin: User, host: str | None, db: AsyncSes
     if owner is not None and owner.role == "super_admin":
         owner = None  # the platform's own domain: platform panel rules
     if owner is not None:
-        if owner.id != admin.id:
+        # The sub-broker, or one of their own staff (tenant_staff).
+        is_own_staff = admin.role == "tenant_staff" and admin.assigned_admin_id == owner.id
+        if owner.id != admin.id and not is_own_staff:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
         return
+    # A sub-broker's staff sign in where their sub-broker does.
+    tenant = admin
+    if admin.role == "tenant_staff" and admin.assigned_admin_id:
+        tenant = await db.get(User, admin.assigned_admin_id) or admin
     if (
-        admin.role == "sub_admin"
-        and admin.custom_domain
-        and admin.admin_subdomain
-        and admin.custom_domain_status == STATUS_READY
+        tenant.role == "sub_admin"
+        and tenant.custom_domain
+        and tenant.admin_subdomain
+        and tenant.custom_domain_status == STATUS_READY
     ):
-        own = f"{admin.admin_subdomain}.{admin.custom_domain}"
-        if own in hostnames_for(admin.custom_domain, admin.app_subdomain, admin.admin_subdomain):
+        own = f"{tenant.admin_subdomain}.{tenant.custom_domain}"
+        if own in hostnames_for(tenant.custom_domain, tenant.app_subdomain, tenant.admin_subdomain):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Sign in to your own admin panel at https://{own}",
@@ -195,6 +201,10 @@ async def get_admin_me(admin: User, db: AsyncSession) -> dict:
                 EMPLOYEE_ROLE_PERMISSIONS.get(emp.role, set())
                 | set(emp.extra_permissions or [])
             )
+            if admin.role == "tenant_staff":
+                # Same cap as require_permission: never more than their sub-broker.
+                from dependencies import _owner_permissions
+                permissions = (permissions & await _owner_permissions(db, admin.assigned_admin_id)) - {"*"}
 
     return {
         "id": str(admin.id),

@@ -1,9 +1,10 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import Link from 'next/link';
 import { adminApi } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { Loader2, Save, AlertTriangle, Shield, Lock, Eye, EyeOff } from 'lucide-react';
+import { Loader2, Save, AlertTriangle, Shield, Lock, Eye, EyeOff, Wallet } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 interface Settings {
@@ -75,6 +76,19 @@ function rowsToSettings(rows: SystemSettingRow[]): Settings {
   };
 }
 
+// What a sub-broker may set for their own clients (settings_store.TENANT_OVERRIDABLE).
+// Their value can only tighten the platform's: switches stay on only if both
+// are on, maxima use the lower value, minima and risk levels the higher.
+const TENANT_KEYS = new Set([
+  'allow_new_registrations', 'require_email_verification', 'allow_deposits', 'allow_withdrawals',
+  'max_open_trades', 'max_pending_orders', 'max_lot_size', 'min_lot_size',
+  'stop_out_level', 'margin_call_level',
+]);
+
+function tenantPayload(p: Record<string, number | boolean>): Record<string, number | boolean> {
+  return Object.fromEntries(Object.entries(p).filter(([k]) => TENANT_KEYS.has(k)));
+}
+
 function settingsToPayload(s: Settings): Record<string, number | boolean> {
   return {
     default_leverage: s.default_leverage,
@@ -130,6 +144,11 @@ export default function SettingsPage() {
     }
   };
 
+  const [isTenant, setIsTenant] = useState(false);
+  useEffect(() => {
+    adminApi.get<{ role?: string }>('/auth/me').then((me) => setIsTenant(me?.role === 'sub_admin' || me?.role === 'tenant_staff')).catch(() => {});
+  }, []);
+
   const fetchSettings = useCallback(async () => {
     setLoading(true);
     try {
@@ -163,7 +182,8 @@ export default function SettingsPage() {
     if (err) { toast.error(err); return; }
     setSaving(true);
     try {
-      await adminApi.put('/settings', { settings: settingsToPayload(settings) });
+      const payload = settingsToPayload(settings);
+      await adminApi.put('/settings', { settings: isTenant ? tenantPayload(payload) : payload });
       toast.success('Settings saved');
     } catch (e: any) {
       toast.error(e.message || 'Failed to save');
@@ -196,14 +216,23 @@ export default function SettingsPage() {
             <h1 className="text-lg font-semibold text-text-primary">System Settings</h1>
             <p className="text-xxs text-text-tertiary mt-0.5">Platform configuration and maintenance controls</p>
           </div>
-          <button
-            onClick={handleSave}
-            disabled={saving || !settings}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-accent/15 text-accent border border-accent/30 hover:bg-accent/25 transition-fast disabled:opacity-50"
-          >
-            <Save size={14} />
-            {saving ? 'Saving...' : 'Save Settings'}
-          </button>
+          <div className="flex items-center gap-2">
+            <Link
+              href="/settings/deposit-wallets"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-text-secondary border border-border-primary hover:bg-bg-hover transition-fast"
+            >
+              <Wallet size={14} />
+              Deposit Wallets
+            </Link>
+            <button
+              onClick={handleSave}
+              disabled={saving || !settings}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-accent/15 text-accent border border-accent/30 hover:bg-accent/25 transition-fast disabled:opacity-50"
+            >
+              <Save size={14} />
+              {saving ? 'Saving...' : 'Save Settings'}
+            </button>
+          </div>
         </div>
 
         {loading ? (
@@ -236,7 +265,7 @@ export default function SettingsPage() {
                     { key: 'max_pending_orders', label: 'Max Pending Orders', suffix: '', step: '1' },
                     { key: 'max_lot_size', label: 'Max Lot Size', suffix: ' lots', step: '0.01' },
                     { key: 'min_lot_size', label: 'Min Lot Size', suffix: ' lots', step: '0.01' },
-                  ].map((field) => (
+                  ].filter((f) => !isTenant || TENANT_KEYS.has(f.key)).map((field) => (
                     <div key={field.key} className="flex items-center justify-between gap-4">
                       <label className="text-xs text-text-secondary shrink-0">{field.label}</label>
                       <div className="flex items-center gap-1">
@@ -266,7 +295,7 @@ export default function SettingsPage() {
                     { key: 'require_email_verification', label: 'Require Email Verification', desc: 'Off = sign-up creates the account immediately, no OTP step' },
                     { key: 'allow_deposits', label: 'Allow Deposits', desc: 'Enable or disable deposit functionality' },
                     { key: 'allow_withdrawals', label: 'Allow Withdrawals', desc: 'Enable or disable withdrawal requests' },
-                  ].map((toggle) => (
+                  ].filter((t) => !isTenant || TENANT_KEYS.has(t.key)).map((toggle) => (
                     <div key={toggle.key} className={cn('flex items-center justify-between gap-4 p-3 rounded-md border', toggle.danger && settings[toggle.key] ? 'border-danger/30 bg-danger/5' : 'border-border-primary')}>
                       <div>
                         <p className={cn('text-xs font-medium', toggle.danger && settings[toggle.key] ? 'text-danger' : 'text-text-primary')}>{toggle.label}</p>
@@ -287,6 +316,7 @@ export default function SettingsPage() {
               </div>
             </div>
 
+            {!isTenant && (
             <div className="bg-bg-secondary border border-border-primary rounded-md">
               <div className="px-4 py-3 border-b border-border-primary flex items-center gap-2">
                 <Shield size={14} className="text-text-tertiary" />
@@ -320,6 +350,7 @@ export default function SettingsPage() {
                 </table>
               </div>
             </div>
+            )}
 
             <div className="bg-bg-secondary border border-border-primary rounded-md">
               <div className="px-4 py-3 border-b border-border-primary flex items-center gap-2">

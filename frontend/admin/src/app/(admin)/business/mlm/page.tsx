@@ -11,15 +11,36 @@ interface MLMLevel {
   distribution_pct: number;
 }
 
+type CommissionMode = 'percentage' | 'difference';
+
+const MODES: { id: CommissionMode; title: string; body: string; example: string }[] = [
+  {
+    id: 'percentage',
+    title: 'Percentage split',
+    body: "The referring IB's per-lot rate is split up the chain by the level percentages below.",
+    example: 'Rate $10, levels 50 / 20 / 30 → IB $5, IB above $2, next $3',
+  },
+  {
+    id: 'difference',
+    title: 'Rate difference (Master IB → Sub IB)',
+    body: 'Every IB has its own per-lot rate (set in IB Program). The referring IB gets its rate; each IB above gets its own rate minus the rate below it. Master IBs can set their sub-IBs\' rates. Level percentages are not used.',
+    example: 'Master $10 › Sub IB $7 › IB $5 → IB $5, Sub IB $2, Master $3',
+  },
+];
+
 export default function MLMPage() {
   const [levels, setLevels] = useState<MLMLevel[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [mode, setMode] = useState<CommissionMode>('percentage');
+  const [selfCommission, setSelfCommission] = useState(false);
 
   const fetchConfig = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await adminApi.get<{ mlm_levels: number; mlm_distribution: number[] }>('/business/mlm/config');
+      const res = await adminApi.get<{ mlm_levels: number; mlm_distribution: number[]; commission_mode?: CommissionMode; self_commission?: boolean }>('/business/mlm/config');
+      setMode(res.commission_mode === 'difference' ? 'difference' : 'percentage');
+      setSelfCommission(!!res.self_commission);
       const dist = res.mlm_distribution || [40, 25, 15, 10, 10];
       const count = res.mlm_levels || dist.length;
       const lvls: MLMLevel[] = [];
@@ -68,6 +89,8 @@ export default function MLMPage() {
       await adminApi.put('/business/mlm/config', {
         mlm_levels: levels.length,
         mlm_distribution: levels.map(l => l.distribution_pct),
+        commission_mode: mode,
+        self_commission: selfCommission,
       });
       toast.success('MLM configuration saved');
     } catch (e: any) {
@@ -98,12 +121,55 @@ export default function MLMPage() {
           </button>
         </div>
 
+        {!loading && (
+          <div className="bg-bg-secondary border border-border-primary rounded-md">
+            <div className="px-4 py-3 border-b border-border-primary">
+              <h2 className="text-sm font-medium text-text-primary">Commission Mode</h2>
+              <p className="text-xxs text-text-tertiary mt-0.5">How IB commission on each lot is shared up the IB chain. Applies to new trades after you save.</p>
+            </div>
+            <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+              {MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setMode(m.id)}
+                  className={cn(
+                    'text-left rounded-md border p-3 transition-fast',
+                    mode === m.id ? 'border-accent bg-accent/10' : 'border-border-primary hover:bg-bg-hover',
+                  )}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className={cn('w-3 h-3 rounded-full border', mode === m.id ? 'border-accent bg-accent' : 'border-border-primary')} />
+                    <span className="text-xs font-semibold text-text-primary">{m.title}</span>
+                  </div>
+                  <p className="text-xxs text-text-secondary mt-1.5">{m.body}</p>
+                  <p className="text-xxs text-text-tertiary mt-1 font-mono">{m.example}</p>
+                </button>
+              ))}
+            </div>
+            <label className="mx-4 mb-4 flex cursor-pointer items-start gap-3 rounded-md border border-border-primary p-3 hover:bg-bg-hover">
+              <input
+                type="checkbox"
+                checked={selfCommission}
+                onChange={(e) => setSelfCommission(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-[var(--color-accent,#D60101)]"
+              />
+              <span>
+                <span className="block text-xs font-semibold text-text-primary">Pay IBs commission on their own trades</span>
+                <span className="block text-xxs text-text-secondary mt-1">
+                  An IB&apos;s own live trade is paid as if the IB were its own client: the IB earns level 1 at its own rate and the IBs above it are paid as usual. Off: an IB&apos;s own trades pay only the IB who referred them.
+                </span>
+              </span>
+            </label>
+          </div>
+        )}
+
         {loading ? (
           <div className="flex items-center justify-center py-12">
             <Loader2 size={20} className="animate-spin text-text-tertiary" />
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className={cn('grid grid-cols-1 lg:grid-cols-2 gap-4', mode === 'difference' && 'opacity-50')}>
             <div className="bg-bg-secondary border border-border-primary rounded-md">
               <div className="px-4 py-3 border-b border-border-primary">
                 <h2 className="text-sm font-medium text-text-primary">Level Distribution</h2>

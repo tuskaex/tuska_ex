@@ -170,6 +170,131 @@ export default function BusinessPage() {
 }
 
 
+interface SubIB {
+  id: string;
+  name: string;
+  email: string;
+  referral_code: string;
+  clients: number;
+  rate_per_lot: number;
+  my_margin_per_lot: number;
+  total_earned: number;
+}
+
+/* Rate-difference mode: the IB sees its own per-lot rate and sets the rate of
+   each direct sub-IB. On a sub-IB client's lot the sub-IB gets its rate and
+   this IB gets the gap. */
+function SubIBRates({ myRate }: { myRate: number }) {
+  const [items, setItems] = useState<SubIB[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState<string | null>(null);
+
+  const load = async () => {
+    try {
+      const res = await api.get<{ items: SubIB[] }>('/business/ib/sub-ibs');
+      setItems(res.items || []);
+      setDrafts(Object.fromEntries((res.items || []).map((i) => [i.id, String(i.rate_per_lot)])));
+    } catch {}
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const save = async (sub: SubIB) => {
+    const rate = parseFloat(drafts[sub.id] ?? '');
+    if (!(rate > 0)) { toast.error('Enter a rate above 0'); return; }
+    if (rate > myRate) { toast.error(`Rate cannot be above your own rate ($${fmt(myRate)}/lot)`); return; }
+    setSaving(sub.id);
+    try {
+      await api.put(`/business/ib/sub-ibs/${sub.id}/rate`, { rate_per_lot: rate });
+      toast.success(`${sub.name}: $${fmt(rate)}/lot`);
+      await load();
+    } catch (e: unknown) {
+      toast.error(getErrorMessage(e, 'Failed to save rate'));
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  return (
+    <div className="rounded-2xl border border-border-primary bg-bg-card p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Network size={15} className="text-[#D60101]" strokeWidth={2.4} />
+          <p className="text-sm font-semibold text-text-primary">Sub-IB Rates</p>
+        </div>
+        <p className="text-xs text-text-secondary">
+          Your rate: <span className="font-mono font-bold text-text-primary">${fmt(myRate)}</span> / lot
+        </p>
+      </div>
+      <p className="mt-1.5 text-xs text-text-secondary leading-relaxed">
+        Set what each sub-IB earns per lot. On their clients&apos; trades you earn the difference between your rate and theirs.
+        Your own direct clients pay you the full ${fmt(myRate)}/lot.
+      </p>
+      {items.length === 0 ? (
+        <p className="mt-4 text-xs text-text-tertiary">
+          No sub-IBs yet. A trader who registers with your referral link and is approved as an IB becomes your sub-IB.
+        </p>
+      ) : (
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[560px] text-xs">
+            <thead>
+              <tr className="border-b border-border-primary text-left text-[11px] uppercase tracking-wide text-text-tertiary">
+                <th className="py-2 pr-3 font-medium">Sub-IB</th>
+                <th className="py-2 pr-3 font-medium">Clients</th>
+                <th className="py-2 pr-3 font-medium">Their rate / lot</th>
+                <th className="py-2 pr-3 font-medium text-right">You earn / lot</th>
+                <th className="py-2 font-medium text-right" />
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((sub) => {
+                const draft = parseFloat(drafts[sub.id] ?? '');
+                const margin = Number.isFinite(draft) ? Math.max(myRate - draft, 0) : sub.my_margin_per_lot;
+                const changed = drafts[sub.id] !== String(sub.rate_per_lot);
+                return (
+                  <tr key={sub.id} className="border-b border-border-primary/60">
+                    <td className="py-2.5 pr-3">
+                      <p className="font-medium text-text-primary">{sub.name}</p>
+                      <p className="text-[11px] text-text-tertiary font-mono">{sub.referral_code}</p>
+                    </td>
+                    <td className="py-2.5 pr-3 tabular-nums text-text-secondary">{sub.clients}</td>
+                    <td className="py-2.5 pr-3">
+                      <div className="flex items-center gap-1">
+                        <span className="text-text-tertiary">$</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          max={myRate}
+                          value={drafts[sub.id] ?? ''}
+                          onChange={(e) => setDrafts((d) => ({ ...d, [sub.id]: e.target.value }))}
+                          className="w-24 rounded-lg border border-border-primary bg-bg-hover px-2 py-1.5 font-mono text-xs text-text-primary focus:outline-none focus:border-[#D60101]"
+                        />
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">${fmt(margin)}</td>
+                    <td className="py-2.5 text-right">
+                      <button
+                        type="button"
+                        disabled={!changed || saving === sub.id}
+                        onClick={() => save(sub)}
+                        className="rounded-lg bg-[#D60101] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#A30000] disabled:opacity-40 transition-colors"
+                      >
+                        {saving === sub.id ? 'Saving…' : 'Save'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
 function IBTab() {
   const brandName = useBrandName('this platform');
   const [status, setStatus] = useState<any>(null);
@@ -274,6 +399,10 @@ function IBTab() {
             Code: <span className="font-mono font-bold text-[#D60101]">{dashboard.referral_code}</span>
           </p>
         </div>
+      )}
+
+      {dashboard?.commission_mode === 'difference' && (
+        <SubIBRates myRate={dashboard?.commission_per_lot || 0} />
       )}
 
       {referrals.length > 0 && (

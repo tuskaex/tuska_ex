@@ -27,7 +27,7 @@ def _scope(admin):
 def _txn_in_scope(admin, users):
     """Transactions in the caller's pool. Platform-level rows (no user, e.g.
     some admin_commission entries) belong to the platform, never a tenant."""
-    if admin is not None and admin.role == "sub_admin":
+    if admin is not None and admin.role in ("sub_admin", "tenant_staff"):
         return Transaction.user_id.in_(users)
     return or_(Transaction.user_id.in_(users), Transaction.user_id.is_(None))
 

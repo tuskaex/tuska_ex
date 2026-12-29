@@ -72,6 +72,8 @@ class StreamSpreadCache:
                             SpreadConfig.instrument_id.is_(None),
                             SpreadConfig.segment_id.is_(None),
                             SpreadConfig.user_id.is_(None),
+                            # Broadcast stream = the platform's spread only.
+                            SpreadConfig.owner_admin_id.is_(None),
                         )
                         .order_by(SpreadConfig.created_at.desc())
                         .limit(1)

@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { isTenantBlockedPath } from '@/config/marketingPaths';
 import { isTenantHost } from '@/lib/tenantHost';
-import { siteNotAvailable, tenantHostIsLive } from '@/lib/tenantLiveness';
+import { siteNotAvailable, tenantHostInfo, tenantHostIsLive } from '@/lib/tenantLiveness';
+import { SITE_PATHS } from '@/lib/siteBrand';
 
 /**
  * ── Terminal on its own domain (NEXT_PUBLIC_TERMINAL_ORIGIN) ──────
@@ -258,11 +259,62 @@ export async function middleware(req: NextRequest) {
   if (onTenantDomain && pathname === '/auth/portal' && isTopLevelNavigation(req)) {
     return noCacheRedirect(new URL('/auth/login', req.url).toString());
   }
+  /* Split layout: a broker with an app subdomain AND their website switched on
+   * gets the website on the apex and www, and the client area (sign-in,
+   * sign-up, dashboard, terminal) on the app subdomain, e.g.
+   *   broker.com / www.broker.com → website
+   *   trade.broker.com            → client area
+   * One-host brokers (no app subdomain) are unchanged: appHost is ''. */
+  const tenantInfo = onTenantDomain ? await tenantHostInfo(host) : null;
+  const appHost = tenantInfo?.website ? tenantInfo.appHost : '';
+  const onAppHost = Boolean(appHost) && host === appHost;
+  const onSiteHost = Boolean(appHost) && host !== appHost;
+  // Their website is served on this host: one-host brokers with it on, or the
+  // apex/www of a split one — never on the app subdomain.
+  const siteHere = Boolean(tenantInfo?.website) && !onAppHost;
+  const apexOfApp = appHost.split('.').slice(1).join('.');
+  const hasSession = Boolean(
+    req.cookies.get(ACCESS_COOKIE)?.value || req.cookies.get(REFRESH_COOKIE)?.value,
+  );
+
+  /* The broker's own website lives under /site (src/app/site) and is reached
+   * only through its clean URLs on their domain. Nowhere else — TuskaEx's
+   * hosts, or a broker with the website off — serves it. */
+  if (pathname === '/site' || pathname.startsWith('/site/')) {
+    if (siteHere && isTopLevelNavigation(req)) {
+      return noCacheRedirect(new URL(pathname.slice(5) || '/', req.url).toString());
+    }
+    if (onAppHost && apexOfApp && isTopLevelNavigation(req)) {
+      return noCacheRedirect(`https://${apexOfApp}${pathname.slice(5) || '/'}${search}`);
+    }
+    return new NextResponse(null, { status: 404 });
+  }
+  if (onSiteHost && !isNeutral(pathname) && !SITE_PATHS.includes(pathname)) {
+    // Website host: sign-in, sign-up and every client page live on the app
+    // host. Only address-bar navigations move across (see isTopLevelNavigation).
+    if (!isTopLevelNavigation(req)) return NextResponse.next();
+    return noCacheRedirect(`https://${appHost}${pathname}${search}`);
+  }
+  if (onAppHost && !isNeutral(pathname) && SITE_PATHS.includes(pathname) && isTopLevelNavigation(req)) {
+    // App host: its root is the client area; the website's pages are on the apex.
+    if (pathname === '/') {
+      return noCacheRedirect(new URL(hasSession ? '/dashboard' : '/auth/login', req.url).toString());
+    }
+    if (apexOfApp) return noCacheRedirect(`https://${apexOfApp}${pathname}${search}`);
+  }
   if (onTenantDomain && !isNeutral(pathname) && !isAuthPath(pathname)) {
-    const signedIn = Boolean(
-      req.cookies.get(ACCESS_COOKIE)?.value || req.cookies.get(REFRESH_COOKIE)?.value,
-    );
-    if (isTenantBlockedPath(pathname) || !signedIn) {
+    // A broker with their website switched on serves THEIR site — a separate
+    // site, nothing from TuskaEx's. Any TuskaEx marketing URL goes to their home.
+    if (siteHere) {
+      if (SITE_PATHS.includes(pathname)) {
+        return NextResponse.rewrite(new URL(`/site${pathname === '/' ? '' : pathname}${search}`, req.url));
+      }
+      if (isTenantBlockedPath(pathname)) {
+        if (!isTopLevelNavigation(req)) return NextResponse.next();
+        return noCacheRedirect(new URL('/', req.url).toString());
+      }
+    }
+    if (isTenantBlockedPath(pathname) || !hasSession) {
       if (!isTopLevelNavigation(req)) return NextResponse.next();
       return noCacheRedirect(new URL('/auth/login', req.url).toString());
     }

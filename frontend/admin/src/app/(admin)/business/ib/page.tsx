@@ -32,6 +32,10 @@ interface IBAgent {
   custom_commission_per_lot?: number;
   custom_commission_per_trade?: number;
   created_at: string;
+  parent_ib_id?: string | null;
+  parent_name?: string | null;
+  parent_referral_code?: string | null;
+  effective_rate_per_lot?: number | null;
 }
 
 interface CommissionPlan {
@@ -101,6 +105,7 @@ export default function IBPage() {
   });
   const [commissionPlan, setCommissionPlan] = useState('default');
   const [customPerLot, setCustomPerLot] = useState('');
+  const [parentIb, setParentIb] = useState('');
   const [rejectReason, setRejectReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -127,7 +132,7 @@ export default function IBPage() {
         const res = await adminApi.get<{ items: IBApplication[] }>('/business/ib/applications', { status: 'pending' });
         setApplications(res.items || []);
       } else if (tab === 'active') {
-        const res = await adminApi.get<{ items: IBAgent[] }>('/business/ib/agents');
+        const res = await adminApi.get<{ items: IBAgent[] }>('/business/ib/agents', { per_page: '100' });
         setAgents(res.items || []);
       } else if (tab === 'tree') {
         setTreeLoading(true);
@@ -264,6 +269,10 @@ export default function IBPage() {
         // Default — clear everything
         body.commission_plan_id = null;
       }
+      // Parent first: a sub-IB's rate is checked against its parent's.
+      if ((editCommissionModal.parent_ib_id || '') !== parentIb) {
+        await adminApi.put(`/business/ib/agents/${editCommissionModal.id}/parent`, { parent_ib_id: parentIb || null });
+      }
       await adminApi.put(`/business/ib/agents/${editCommissionModal.id}/commission`, body);
       toast.success('Commission updated successfully');
       setEditCommissionModal(null);
@@ -323,6 +332,10 @@ export default function IBPage() {
     const total = planForm.mlm_distribution.reduce((a, b) => a + (Number(b) || 0), 0);
     if (total > 100) {
       toast.error('MLM distribution total cannot exceed 100%');
+      return;
+    }
+    if (total <= 0) {
+      toast.error('MLM levels total 0% — no IB would be paid. Set L1 (the IB who referred the client) above 0.');
       return;
     }
     setSubmitting(true);
@@ -475,8 +488,8 @@ export default function IBPage() {
                     <table className="w-full min-w-[960px]">
                       <thead>
                         <tr className="border-b border-border-primary bg-bg-tertiary/40">
-                          {['Name', 'Referral Code', 'Level', 'Referrals', 'Total Earned', 'Pending', 'Joined', 'Actions'].map((col) => (
-                            <th key={col} className={cn('text-left px-4 py-2.5 text-xxs font-medium text-text-tertiary uppercase tracking-wide', ['Total Earned', 'Pending'].includes(col) && 'text-right', col === 'Actions' && 'text-right')}>
+                          {['Name', 'Referral Code', 'Parent IB', 'Level', 'Rate / Lot', 'Referrals', 'Total Earned', 'Pending', 'Joined', 'Actions'].map((col) => (
+                            <th key={col} className={cn('text-left px-4 py-2.5 text-xxs font-medium text-text-tertiary uppercase tracking-wide', ['Total Earned', 'Pending', 'Rate / Lot'].includes(col) && 'text-right', col === 'Actions' && 'text-right')}>
                               {col}
                             </th>
                           ))}
@@ -498,7 +511,16 @@ export default function IBPage() {
                               <p className="text-xxs text-text-tertiary mt-0.5">{agent.user_email}</p>
                             </td>
                             <td className="px-4 py-2.5 text-xs text-accent font-mono tabular-nums">{agent.referral_code}</td>
+                            <td className="px-4 py-2.5 text-xs text-text-secondary">
+                              {agent.parent_referral_code ? (
+                                <>
+                                  <span>{agent.parent_name}</span>
+                                  <p className="text-xxs text-text-tertiary font-mono">{agent.parent_referral_code}</p>
+                                </>
+                              ) : <span className="text-text-tertiary">—</span>}
+                            </td>
                             <td className="px-4 py-2.5 text-xs text-text-primary">L{agent.level}</td>
+                            <td className="px-4 py-2.5 text-xs text-text-primary text-right font-mono tabular-nums">${formatMoney(agent.effective_rate_per_lot || 0)}</td>
                             <td className="px-4 py-2.5 text-xs text-text-primary font-mono tabular-nums">{agent.referral_count}</td>
                             <td className="px-4 py-2.5 text-xs text-success text-right font-mono tabular-nums">${formatMoney(agent.total_earned)}</td>
                             <td className="px-4 py-2.5 text-xs text-warning text-right font-mono tabular-nums">${formatMoney(agent.pending_payout)}</td>
@@ -506,7 +528,7 @@ export default function IBPage() {
                             <td className="px-4 py-2.5 text-right">
                               <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
                                 <button
-                                  onClick={() => { setEditCommissionModal(agent); setCommissionPlan(agent.commission_plan_id || 'default'); setCustomPerLot(agent.custom_commission_per_lot?.toString() || ''); }}
+                                  onClick={() => { setEditCommissionModal(agent); setCommissionPlan(agent.commission_plan_id || (agent.custom_commission_per_lot ? 'custom' : 'default')); setCustomPerLot(agent.custom_commission_per_lot?.toString() || ''); setParentIb(agent.parent_ib_id || ''); }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xxs font-medium bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25 transition-fast"
                                 >
                                   <Edit size={12} /> Edit
@@ -749,6 +771,18 @@ export default function IBPage() {
                   </div>
                 </>
               )}
+              <div>
+                <label className="block text-xxs text-text-tertiary mb-1">Parent IB (Master IB above this IB)</label>
+                <select value={parentIb} onChange={(e) => setParentIb(e.target.value)} className="w-full text-xs py-1.5 px-2 bg-bg-input border border-border-primary rounded-md">
+                  <option value="">— None (top-level IB) —</option>
+                  {agents.filter((a) => a.id !== editCommissionModal.id).map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.user_name || a.user_email} · {a.referral_code} · ${formatMoney(a.effective_rate_per_lot || 0)}/lot
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xxs text-text-tertiary mt-1">In rate-difference mode this IB&apos;s rate must be at or below the parent&apos;s; the parent earns the gap.</p>
+              </div>
             </div>
             <div className="px-5 py-3 border-t border-border-primary flex justify-end gap-2">
               <button onClick={() => setEditCommissionModal(null)} className="px-3 py-1.5 rounded-md text-xs text-text-secondary border border-border-primary hover:bg-bg-hover transition-fast">Cancel</button>
@@ -825,6 +859,11 @@ export default function IBPage() {
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xxs text-text-tertiary">
                             <span>${plan.commission_per_lot}/lot</span>
                             <span className="font-mono">[{(plan.mlm_distribution || []).join(', ')}]</span>
+                            {(plan.mlm_distribution || []).reduce((a, b) => a + (Number(b) || 0), 0) <= 0 && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm bg-danger/15 text-danger font-medium">
+                                <AlertTriangle size={10} /> 0% split — pays no IB
+                              </span>
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -877,7 +916,10 @@ export default function IBPage() {
 
                   <div className="pt-2">
                     <div className="flex items-center justify-between mb-2">
-                      <label className="text-xxs text-text-tertiary uppercase tracking-wide">MLM Levels — % per level</label>
+                      <div>
+                        <label className="text-xxs text-text-tertiary uppercase tracking-wide">MLM Levels — % per level</label>
+                        <p className="text-xxs text-text-tertiary mt-0.5">L1 is the IB who referred the client. L2 is the IB above them, and so on.</p>
+                      </div>
                       <button onClick={addLevel} disabled={planForm.mlm_distribution.length >= 20} className="text-xxs px-2 py-1 rounded bg-accent/15 text-accent border border-accent/30 hover:bg-accent/25 inline-flex items-center gap-1 disabled:opacity-50">
                         <Plus size={10} /> Add Level
                       </button>
@@ -885,7 +927,9 @@ export default function IBPage() {
                     <div className="space-y-1.5">
                       {planForm.mlm_distribution.map((pct, idx) => (
                         <div key={idx} className="flex items-center gap-2">
-                          <span className="text-xxs text-text-tertiary w-12 shrink-0">L{idx + 1}</span>
+                          <span className="text-xxs text-text-tertiary w-28 shrink-0">
+                            L{idx + 1} <span className="opacity-70">· {idx === 0 ? 'Referring IB' : idx === 1 ? 'IB above' : `${idx} levels up`}</span>
+                          </span>
                           <input
                             type="number" step="0.1" min="0" max="100"
                             value={pct}
@@ -910,11 +954,14 @@ export default function IBPage() {
                     {(() => {
                       const total = planForm.mlm_distribution.reduce((a, b) => a + (Number(b) || 0), 0);
                       const over = total > 100;
+                      const none = total <= 0;
                       return (
-                        <div className={cn('mt-2.5 p-2 rounded-md text-xxs flex items-center gap-1.5', over ? 'bg-danger/10 text-danger border border-danger/20' : 'bg-bg-tertiary text-text-secondary border border-border-primary')}>
-                          {over && <AlertTriangle size={12} />}
+                        <div className={cn('mt-2.5 p-2 rounded-md text-xxs flex items-center gap-1.5', over || none ? 'bg-danger/10 text-danger border border-danger/20' : 'bg-bg-tertiary text-text-secondary border border-border-primary')}>
+                          {(over || none) && <AlertTriangle size={12} />}
                           <span className="font-mono">Total: {total.toFixed(1)}%</span>
-                          {!over && <span className="ml-auto">Broker keeps {(100 - total).toFixed(1)}%</span>}
+                          {none
+                            ? <span className="ml-auto">No IB will be paid — set L1 above 0</span>
+                            : !over && <span className="ml-auto">Broker keeps {(100 - total).toFixed(1)}%</span>}
                         </div>
                       );
                     })()}

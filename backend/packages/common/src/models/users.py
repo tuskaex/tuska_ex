@@ -102,6 +102,20 @@ class User(Base):
     # this repo serves /uploads directly.
     logo_url = Column(Text, nullable=True)
     support_email = Column(String(255), nullable=True)
+    # Public website on their domain (migration 0082): off = the domain goes
+    # straight to login. The legal name and address are what the site names
+    # as the operating company.
+    website_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    company_legal_name = Column(String(200), nullable=True)
+    company_address = Column(Text, nullable=True)
+    # Their website's own copy; empty = the template's default wording.
+    website_headline = Column(String(120), nullable=True)
+    website_subheadline = Column(String(300), nullable=True)
+    website_about = Column(Text, nullable=True)
+    # Website variant number (unique per broker; picks design and copy) and an
+    # optional pinned colour design (NULL = from the variant number), 0083.
+    website_template = Column(String(20), nullable=True)
+    website_seed = Column(Integer, nullable=True)
     support_whatsapp = Column(String(32), nullable=True)
     # Theme colour, uppercase `#RRGGBB` (migration 0062). NULL = platform blue.
     brand_color = Column(String(7), nullable=True)
@@ -372,6 +386,10 @@ class AuditLog(Base):
     old_values = Column(JSONB)
     new_values = Column(JSONB)
     ip_address = Column(INET)
+    # Whose admin panel the action happened in: the sub-broker's id for a
+    # sub-broker (or their staff), NULL for the platform. Stamped by
+    # write_audit_log; a sub-broker's Admin audit logs show only their own.
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 

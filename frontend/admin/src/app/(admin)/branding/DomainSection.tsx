@@ -63,8 +63,16 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
   const [tenants, setTenants] = useState<SubAdmin[]>([]);
   const [tenantId, setTenantId] = useState('');
   const [host, setHost] = useState('');
-  const [mode, setMode] = useState<'apex' | 'subdomain'>('apex');
+  // 'split' and 'subdomain' store the same thing (an app subdomain); the
+  // broker's website switch decides whether the apex is served as their site.
+  const [mode, setMode] = useState<'apex' | 'split' | 'subdomain'>('apex');
   const [appSub, setAppSub] = useState('app');
+  const pickMode = (m: 'apex' | 'split' | 'subdomain') => {
+    setMode(m);
+    // Swap the suggested label with the mode, but never a label they typed.
+    if (m === 'split' && (appSub === 'app' || !appSub.trim())) setAppSub('trade');
+    if (m === 'subdomain' && (appSub === 'trade' || !appSub.trim())) setAppSub('app');
+  };
   const [wantAdmin, setWantAdmin] = useState(true);
   const [adminSub, setAdminSub] = useState('admin');
   const [busy, setBusy] = useState(false);
@@ -115,7 +123,7 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
     try {
       const res = await adminApi.post<SubAdmin>(`/sub-admins/${tenantId}/domain`, {
         domain: host.trim(),
-        app_subdomain: mode === 'subdomain' ? appSub.trim() || null : null,
+        app_subdomain: mode === 'apex' ? null : appSub.trim() || null,
         admin_subdomain: wantAdmin ? adminSub.trim() || null : null,
       });
       setAssigned(res.domain);
@@ -200,12 +208,12 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
         <span className="block text-xxs uppercase tracking-wide text-text-tertiary mb-1.5">
           Hosting mode
         </span>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {(['apex', 'subdomain'] as const).map((m) => (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {(['apex', 'split', 'subdomain'] as const).map((m) => (
             <button
               key={m}
               type="button"
-              onClick={() => setMode(m)}
+              onClick={() => pickMode(m)}
               className={cn(
                 'text-left p-3 rounded-md border transition-fast',
                 mode === m
@@ -214,16 +222,31 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
               )}
             >
               <span className="block text-xs text-text-primary mb-0.5">
-                {m === 'apex' ? 'Apex mode' : 'Subdomain mode'}
+                {m === 'apex' ? 'Apex mode' : m === 'split' ? 'Website + trade subdomain' : 'Subdomain mode'}
               </span>
               <span className="block text-xxs text-text-tertiary">
                 {m === 'apex'
-                  ? 'The portal is served on broker.com and www.broker.com.'
-                  : 'Only app.broker.com is served; the apex stays theirs.'}
+                  ? 'Everything on broker.com and www.broker.com.'
+                  : m === 'split'
+                    ? 'Website on broker.com; sign-in and trading on trade.broker.com.'
+                    : 'Only app.broker.com is served; the apex stays theirs.'}
               </span>
             </button>
           ))}
         </div>
+        {mode === 'split' && selected && selected.website_enabled === false && (
+          <p className="flex items-start gap-1.5 text-xxs text-warning mt-1.5">
+            <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+            <span>
+              {selected.full_name || selected.email}&apos;s website is switched off, so
+              broker.com would not be served. Switch it on at{' '}
+              <Link href={`/sub-admins/${selected.id}`} className="text-accent hover:underline">
+                Sub-brokers → {selected.full_name || selected.email} → Website
+              </Link>
+              .
+            </span>
+          </p>
+        )}
       </div>
 
       <div>
@@ -241,13 +264,22 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
         </p>
       </div>
 
-      {mode === 'subdomain' && (
-        <input
-          value={appSub}
-          onChange={(e) => setAppSub(e.target.value)}
-          placeholder="app"
-          className={inputCls}
-        />
+      {mode !== 'apex' && (
+        <div>
+          <span className="block text-xxs uppercase tracking-wide text-text-tertiary mb-1.5">
+            User panel subdomain
+          </span>
+          <input
+            value={appSub}
+            onChange={(e) => setAppSub(e.target.value)}
+            placeholder={mode === 'split' ? 'trade' : 'app'}
+            className={inputCls}
+          />
+          <p className="text-xxs text-text-tertiary mt-1">
+            Sign-in and trading at {appSub.trim() || (mode === 'split' ? 'trade' : 'app')}.{typed || 'broker.com'}
+            {mode === 'split' ? `; their website at ${typed || 'broker.com'}` : ''}
+          </p>
+        </div>
       )}
 
       <label className="flex items-center gap-2 text-xs text-text-secondary">
@@ -278,8 +310,8 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
       {alreadyHere && (
         <p className="flex items-start gap-1.5 text-xxs text-text-tertiary">
           <CheckCircle2 size={12} className="shrink-0 mt-0.5 text-success" />
-          Already assigned to this tenant — assigning again just re-reads the
-          records below.
+          Already assigned to this tenant — assigning again applies the hosting
+          mode and subdomains above and shows the records below.
         </p>
       )}
       {holder && !tenantId && (
@@ -340,12 +372,14 @@ function AssignToTenant({ onChanged }: { onChanged: () => void }) {
               .map((r) => `${r.type}\t${r.host}\t${r.value}`)
               .join('\n')}
           />
+          <div className="text-xxs text-text-secondary space-y-0.5">
+            {assigned.site_url && <p>Website: {assigned.site_url}</p>}
+            {assigned.app_url && <p>User panel: {assigned.app_url}</p>}
+            {assigned.admin_url && <p>Admin panel: {assigned.admin_url}</p>}
+          </div>
           <p className="text-xxs text-text-tertiary">
-            The server also has to serve these hostnames —{' '}
-            <code className="text-accent">
-              connect-tenant-domain.sh {assigned.custom_domain}
-              {assigned.admin_subdomain ? ` --admin ${assigned.admin_subdomain}` : ''}
-            </code>
+            Nothing else is needed: once these records resolve, the server serves
+            these hostnames and issues their SSL certificate within a few minutes.
           </p>
         </div>
       )}

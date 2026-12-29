@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.common.src.database import get_db
 from dependencies import require_permission
 from packages.common.src.models import User
-from packages.common.src.admin_schemas import ModifyPositionRequest, ClosePositionRequest, CreateTradeRequest, BulkCreateTradeRequest
+from packages.common.src.admin_schemas import ModifyPositionRequest, ClosePositionRequest, CreateTradeRequest, BulkCreateTradeRequest, AdminModifyOrderRequest
 from services import trade_service
 
 router = APIRouter(prefix="/trades", tags=["Trades"])
@@ -79,6 +79,36 @@ async def close_position(
 ):
     return await trade_service.close_position(scope_admin=admin, 
         position_id=position_id, body=body, admin_id=admin.id,
+        ip_address=request.client.host if request.client else None, db=db,
+    )
+
+
+@router.put("/order/{order_id}")
+async def modify_pending_order(
+    order_id: uuid.UUID,
+    body: AdminModifyOrderRequest,
+    request: Request,
+    admin: User = Depends(require_permission("trades.modify", tenant_safe=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Edit a client's pending order (price, SL, TP, lots)."""
+    return await trade_service.modify_pending_order(
+        scope_admin=admin, order_id=order_id, body=body, admin_id=admin.id,
+        ip_address=request.client.host if request.client else None, db=db,
+    )
+
+
+@router.delete("/order/{order_id}")
+async def cancel_pending_order(
+    order_id: uuid.UUID,
+    request: Request,
+    reason: str = Query(None),
+    admin: User = Depends(require_permission("trades.close", tenant_safe=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete (cancel) a client's pending order."""
+    return await trade_service.cancel_pending_order(
+        scope_admin=admin, order_id=order_id, admin_id=admin.id, reason=reason,
         ip_address=request.client.host if request.client else None, db=db,
     )
 

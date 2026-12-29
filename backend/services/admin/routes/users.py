@@ -8,6 +8,7 @@ from dependencies import require_permission, require_user_in_scope
 from packages.common.src.models import User
 from packages.common.src.admin_schemas import FundRequest, CreditRequest
 from services import user_service
+from services import client_admin_service as cas
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -29,6 +30,78 @@ async def list_users(
         status_filter=status_filter, kyc_filter=kyc_filter, group_id=group_id, db=db,
         scope_admin=admin,
     )
+
+
+def _ip(request: Request):
+    return request.client.host if request.client else None
+
+
+@router.post("")
+async def create_client(
+    body: cas.CreateClientRequest,
+    request: Request,
+    # tenant_safe: a sub_admin's new client joins their own pool.
+    admin: User = Depends(require_permission("users.create", tenant_safe=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create a client with a first trading account. The login, master and
+    investor passwords are in the answer once and never readable again."""
+    return await cas.create_client(body=body, admin=admin, ip_address=_ip(request), db=db)
+
+
+@router.get("/account-type-options")
+async def account_type_options(
+    admin: User = Depends(require_permission("users.create", tenant_safe=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await cas.list_account_type_options(db, admin)
+
+
+@router.get("/online")
+async def online_users(
+    # tenant_safe: scoped to the caller's pool by scope_user_ids().
+    admin: User = Depends(require_permission("users.view", tenant_safe=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Clients seen in the last 5 minutes (web or desktop), with IP and device."""
+    return await cas.list_online_users(admin=admin, db=db)
+
+
+@router.post("/{user_id}/accounts")
+async def add_trading_account(
+    user_id: uuid.UUID,
+    body: cas.AddAccountRequest,
+    request: Request,
+    admin: User = Depends(require_user_in_scope("users.create")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await cas.add_trading_account(user_id=user_id, body=body, admin=admin, ip_address=_ip(request), db=db)
+
+
+@router.post("/{user_id}/reset-password")
+async def reset_password(
+    user_id: uuid.UUID,
+    body: cas.ResetPasswordRequest,
+    request: Request,
+    admin: User = Depends(require_user_in_scope("users.reset_password")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Set a new login, master or investor password (typed or generated).
+    The answer carries it once; only its hash is stored."""
+    return await cas.reset_password(user_id=user_id, body=body, admin=admin, ip_address=_ip(request), db=db)
+
+
+@router.put("/{user_id}/accounts/{account_id}/group")
+async def change_account_group(
+    user_id: uuid.UUID,
+    account_id: uuid.UUID,
+    body: cas.ChangeGroupRequest,
+    request: Request,
+    admin: User = Depends(require_user_in_scope("users.change_group")),
+    db: AsyncSession = Depends(get_db),
+):
+    return await cas.change_account_group(user_id=user_id, account_id=account_id, body=body,
+                                          admin=admin, ip_address=_ip(request), db=db)
 
 
 @router.get("/{user_id}")

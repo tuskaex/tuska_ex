@@ -44,14 +44,19 @@ UPLOAD_DIR = _upload_dir()
 
 
 async def list_banners(
-    page: str, position: str | None, role: str, db: AsyncSession,
+    page: str, position: str | None, role: str, db: AsyncSession, user_id=None,
 ) -> dict:
+    from packages.common.src.tenant_scope import client_owner_id, owned_by
     now = datetime.utcnow()
+    # A sub-broker's clients see only that sub-broker's banners (never the
+    # platform's TuskaEx-branded ones); platform clients see the platform's.
+    owner = await client_owner_id(db, user_id)
 
     page_filter = or_(Banner.target_page == page, Banner.target_page == "all")
 
     filters = [
         Banner.is_active == True,
+        owned_by(Banner.owner_admin_id, owner),
         page_filter,
         or_(Banner.starts_at == None, Banner.starts_at <= now),
         or_(Banner.ends_at == None, Banner.ends_at >= now),
@@ -86,9 +91,14 @@ async def list_banners(
     }
 
 
-async def track_click(banner_id: UUID, db: AsyncSession) -> dict:
+async def track_click(banner_id: UUID, db: AsyncSession, user_id=None) -> dict:
+    from packages.common.src.tenant_scope import client_owner_id, owned_by
+    owner = await client_owner_id(db, user_id)
     result = await db.execute(
-        select(Banner).where(Banner.id == banner_id, Banner.is_active == True)
+        select(Banner).where(
+            Banner.id == banner_id, Banner.is_active == True,
+            owned_by(Banner.owner_admin_id, owner),
+        )
     )
     banner = result.scalar_one_or_none()
     if not banner:

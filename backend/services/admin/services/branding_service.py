@@ -193,6 +193,14 @@ def to_profile(row: User) -> dict:
         "support_whatsapp": row.support_whatsapp,
         "brand_color": row.brand_color,
         "admin_color": row.admin_color,
+        "website_enabled": bool(getattr(row, "website_enabled", False)),
+        "company_legal_name": row.company_legal_name,
+        "company_address": row.company_address,
+        "website_headline": row.website_headline,
+        "website_subheadline": row.website_subheadline,
+        "website_about": row.website_about,
+        "website_template": row.website_template,
+        "website_seed": row.website_seed,
         "smtp_host": row.smtp_host,
         "smtp_port": row.smtp_port,
         "smtp_user": row.smtp_user,
@@ -314,7 +322,10 @@ def to_public_payload(owner: User | None) -> dict:
     if owner is None:
         return {"brand_name": None, "logo_url": None,
                 "support_email": None, "support_whatsapp": None,
-                "brand_color": None, "admin_color": None}
+                "brand_color": None, "admin_color": None,
+                "website_enabled": False, "company_legal_name": None, "company_address": None,
+                "website_headline": None, "website_subheadline": None, "website_about": None,
+                "website_template": None, "website_seed": None}
     return {
         "brand_name": owner.brand_name,
         "logo_url": owner.logo_url,
@@ -322,6 +333,15 @@ def to_public_payload(owner: User | None) -> dict:
         "support_whatsapp": owner.support_whatsapp,
         "brand_color": owner.brand_color,
         "admin_color": owner.admin_color,
+        # The website's footer, contact and legal pages name these.
+        "website_enabled": bool(getattr(owner, "website_enabled", False)),
+        "company_legal_name": owner.company_legal_name,
+        "company_address": owner.company_address,
+        "website_headline": owner.website_headline,
+        "website_subheadline": owner.website_subheadline,
+        "website_about": owner.website_about,
+        "website_template": owner.website_template,
+        "website_seed": owner.website_seed,
     }
 
 
@@ -337,6 +357,17 @@ async def tenant_public_payload(owner: User | None, db: AsyncSession) -> dict:
     # Whether this host belongs to a live broker at all. The apps serve nothing
     # on a domain whose broker was deleted or suspended.
     payload["active"] = owner is not None
+    # Their public code: the broker's website names its desktop-terminal
+    # download after it, and the installer reads it back (desk_terminal).
+    payload["public_code"] = (await ensure_public_code(owner, db)) if owner is not None else None
+    # Where sign-in and the client area live when the website has the apex to
+    # itself (app subdomain + website on): the trader app keeps the apex and
+    # www for the site and sends everything else here. None = one host does all.
+    payload["app_host"] = (
+        f"{owner.app_subdomain}.{owner.custom_domain}"
+        if owner is not None and owner.custom_domain and owner.app_subdomain
+        and owner.website_enabled else None
+    )
     if owner is not None and not payload["logo_url"]:
         platform = await find_platform_brand(db)
         if platform is not None and platform.logo_url:
@@ -345,6 +376,33 @@ async def tenant_public_payload(owner: User | None, db: AsyncSession) -> dict:
 
 
 # ─── Write ───────────────────────────────────────────────────────────────
+
+# Designs of the sub-broker website template (trader app src/site/themes.ts).
+WEBSITE_TEMPLATES = ("light", "dark", "bold", "minimal", "soft", "corporate")
+
+
+async def next_website_seed(db: AsyncSession) -> int:
+    """A website variant number no broker has had before. Unique numbers give
+    unique sites (ux_users_website_seed enforces it among current brokers).
+
+    From a sequence (0085), not max+1: with max+1 a deleted broker's number
+    went to the next new one, and the new broker's site came out word for
+    word the deleted broker's (HighTrade -> tradersx.us). Kept above the
+    current maximum in case a number was ever set by hand.
+    """
+    from sqlalchemy import func, text
+    top = int((await db.execute(select(func.max(User.website_seed)))).scalar() or 0)
+    try:
+        # Savepoint: before 0085 has run the sequence is missing, and the
+        # failed statement must not abort the caller's transaction.
+        async with db.begin_nested():
+            n = int((await db.execute(text("SELECT nextval('users_website_seed_seq')"))).scalar())
+    except Exception:
+        return top + 1
+    if n <= top:
+        n = top + 1
+        await db.execute(text("SELECT setval('users_website_seed_seq', :n)"), {"n": n})
+    return n
 
 _HEX_COLOR = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
@@ -376,6 +434,14 @@ async def update_branding(
     support_whatsapp: str | None, db: AsyncSession, owner: User | None = None,
     brand_color: str | None = None,
     admin_color: str | None = None,
+    website_enabled: bool | None = None,
+    company_legal_name: str | None = None,
+    company_address: str | None = None,
+    website_headline: str | None = None,
+    website_subheadline: str | None = None,
+    website_about: str | None = None,
+    website_template: str | None = None,
+    website_reshuffle: bool | None = None,
 ) -> dict:
     """`admin` is who is asking; `owner` is whose row is written.
 
@@ -391,8 +457,10 @@ async def update_branding(
         target,
         setting=any(
             v is not None and v.strip()
-            for v in (brand_name, support_email, support_whatsapp, brand_color, admin_color)
-        ),
+            for v in (brand_name, support_email, support_whatsapp, brand_color, admin_color,
+                      company_legal_name, company_address,
+                      website_headline, website_subheadline, website_about, website_template)
+        ) or bool(website_enabled) or bool(website_reshuffle),
     )
 
     # Empty string clears; None (field absent) leaves the value alone.
@@ -406,8 +474,34 @@ async def update_branding(
         target.brand_color = normalize_brand_color(brand_color)
     if admin_color is not None:
         target.admin_color = normalize_brand_color(admin_color)
+    if website_enabled is not None:
+        target.website_enabled = bool(website_enabled)
+    if company_legal_name is not None:
+        target.company_legal_name = company_legal_name.strip()[:200] or None
+    if company_address is not None:
+        target.company_address = company_address.strip()[:1000] or None
+    if website_headline is not None:
+        target.website_headline = website_headline.strip()[:120] or None
+    if website_subheadline is not None:
+        target.website_subheadline = website_subheadline.strip()[:300] or None
+    if website_about is not None:
+        target.website_about = website_about.strip()[:3000] or None
+    if website_template is not None:
+        t = website_template.strip().lower()
+        if t and t not in WEBSITE_TEMPLATES:
+            raise HTTPException(status_code=400, detail=f"Website design must be one of: {', '.join(WEBSITE_TEMPLATES)}")
+        target.website_template = t or None
+    # Every broker's site gets its own variant number: on first switch-on, and
+    # a fresh one when the platform owner asks for a new content mix.
+    if website_reshuffle or (target.website_enabled and target.website_seed is None):
+        target.website_seed = await next_website_seed(db)
 
     await db.commit()
+    # With an app subdomain, the website switch decides whether the apex and
+    # www are served (tenant_hosts.hostnames_for): refresh CORS, cookie scope
+    # and host lookups now rather than up to a minute later.
+    if website_enabled is not None:
+        _tenant_hosts.invalidate()
     return to_profile(target)
 
 
@@ -605,7 +699,7 @@ def normalise_label(raw: str, *, for_admin_panel: bool = False) -> str | None:
 
 
 def hostnames_for(domain: str, app_subdomain: str | None,
-                  admin_subdomain: str | None) -> list[str]:
+                  admin_subdomain: str | None, website: bool = False) -> list[str]:
     """Every hostname we will answer on for this tenant.
 
     Delegates to packages.common so the set the CORS layer allows, the set the
@@ -613,7 +707,7 @@ def hostnames_for(domain: str, app_subdomain: str | None,
     one definition. When these drifted, the symptom was a tenant reporting that
     one of their hosts 403s while another works — with nothing in any log.
     """
-    return _tenant_hosts.hostnames_for(domain, app_subdomain, admin_subdomain)
+    return _tenant_hosts.hostnames_for(domain, app_subdomain, admin_subdomain, website)
 
 
 def _resolver():
@@ -642,10 +736,10 @@ def _lookup_a(host: str) -> dict:
 
 
 async def check_dns(domain: str, app_subdomain: str | None,
-                    admin_subdomain: str | None) -> dict:
+                    admin_subdomain: str | None, website: bool = False) -> dict:
     """Resolve every hostname this tenant needs and compare against our IP."""
     ip = (get_settings().PLATFORM_PUBLIC_IP or "").strip()
-    hosts = hostnames_for(domain, app_subdomain, admin_subdomain)
+    hosts = hostnames_for(domain, app_subdomain, admin_subdomain, website)
     # dnspython is blocking; four lookups at 5s each would stall the worker.
     results = await asyncio.gather(*(asyncio.to_thread(_lookup_a, h) for h in hosts))
     for r in results:
@@ -658,20 +752,25 @@ async def check_dns(domain: str, app_subdomain: str | None,
 
 
 def dns_instructions(domain: str, app_subdomain: str | None,
-                     admin_subdomain: str | None) -> list[dict]:
+                     admin_subdomain: str | None, website: bool = False) -> list[dict]:
     """The rows a tenant copies into their registrar."""
     ip = (get_settings().PLATFORM_PUBLIC_IP or "").strip()
     rows = ([{"type": "A", "host": app_subdomain, "value": ip}]
             if app_subdomain else
             [{"type": "A", "host": "@", "value": ip},
              {"type": "A", "host": "www", "value": ip}])
+    if app_subdomain and website:
+        # Their website on the apex, the client area on the subdomain.
+        rows += [{"type": "A", "host": "@", "value": ip},
+                 {"type": "A", "host": "www", "value": ip}]
     if admin_subdomain:
         rows.append({"type": "A", "host": admin_subdomain, "value": ip})
     return rows
 
 
 def domain_payload(owner: User) -> dict:
-    hosts = (hostnames_for(owner.custom_domain, owner.app_subdomain, owner.admin_subdomain)
+    website = bool(owner.website_enabled)
+    hosts = (hostnames_for(owner.custom_domain, owner.app_subdomain, owner.admin_subdomain, website)
              if owner.custom_domain else [])
     return {
         "custom_domain": owner.custom_domain,
@@ -685,9 +784,13 @@ def domain_payload(owner: User) -> dict:
         "served_hostnames": hosts,
         "platform_ip": (get_settings().PLATFORM_PUBLIC_IP or "").strip(),
         "dns_records": (dns_instructions(owner.custom_domain, owner.app_subdomain,
-                                         owner.admin_subdomain)
+                                         owner.admin_subdomain, website)
                         if owner.custom_domain else []),
         "app_url": (f"https://{hosts[0]}" if hosts else None),
+        # Set only when the website lives on the apex apart from the client
+        # area (app subdomain + website on).
+        "site_url": (f"https://{owner.custom_domain}"
+                     if owner.custom_domain and owner.app_subdomain and website else None),
         "admin_url": (f"https://{owner.admin_subdomain}.{owner.custom_domain}"
                       if owner.admin_subdomain and owner.custom_domain else None),
     }
@@ -758,7 +861,7 @@ async def connect_domain(
     await db.commit()
 
     out = domain_payload(admin)
-    out["dns_check"] = await check_dns(d, app_label, admin_label)
+    out["dns_check"] = await check_dns(d, app_label, admin_label, bool(admin.website_enabled))
     return out
 
 
@@ -777,7 +880,8 @@ async def verify_domain(*, admin: User, db: AsyncSession) -> dict:
         raise HTTPException(status_code=400, detail="No domain connected.")
 
     was_live = admin.custom_domain_status == STATUS_READY
-    result = await check_dns(admin.custom_domain, admin.app_subdomain, admin.admin_subdomain)
+    result = await check_dns(admin.custom_domain, admin.app_subdomain, admin.admin_subdomain,
+                             bool(admin.website_enabled))
     if result["all_matched"]:
         # READY is further along than DNS_VERIFIED; a passing re-check is no
         # reason to walk a live domain backwards.
@@ -893,7 +997,8 @@ async def find_by_domain(host: str, db: AsyncSession) -> User | None:
         )
     )).scalars().all()
     for row in rows:
-        if h in hostnames_for(row.custom_domain, row.app_subdomain, row.admin_subdomain):
+        if h in hostnames_for(row.custom_domain, row.app_subdomain, row.admin_subdomain,
+                              bool(row.website_enabled)):
             return row
     return None
 

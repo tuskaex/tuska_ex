@@ -41,15 +41,19 @@ _client_ip_for_inet = client_ip_for_inet
 
 
 @router.get("/platform-status")
-async def platform_status():
+async def platform_status(request: Request, db: AsyncSession = Depends(get_db)):
     """Public: returns current platform flags so the frontend can gate UI
-    (maintenance banner, register button, etc.). No auth required."""
+    (maintenance banner, register button, etc.). No auth required. On a
+    sub-broker's domain the flags include that sub-broker's own switches."""
     from packages.common.src.settings_store import get_bool_setting
+    from ..services.tenant_resolver import find_owner_by_host
+    owner = await find_owner_by_host(request, db)
+    oid = owner.id if owner is not None else None
     return {
         "maintenance_mode": await get_bool_setting("maintenance_mode", False),
-        "allow_new_registrations": await get_bool_setting("allow_new_registrations", True),
-        "allow_deposits": await get_bool_setting("allow_deposits", True),
-        "allow_withdrawals": await get_bool_setting("allow_withdrawals", True),
+        "allow_new_registrations": await get_bool_setting("allow_new_registrations", True, owner_id=oid),
+        "allow_deposits": await get_bool_setting("allow_deposits", True, owner_id=oid),
+        "allow_withdrawals": await get_bool_setting("allow_withdrawals", True, owner_id=oid),
     }
 
 

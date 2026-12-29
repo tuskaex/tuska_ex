@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { adminApi } from '@/lib/api';
-import { Loader2, Plus, Pencil, Trash2, RefreshCw, Layers } from 'lucide-react';
+import { Loader2, Plus, Pencil, Trash2, RefreshCw, Layers, Users } from 'lucide-react';
+import Link from 'next/link';
+import { ModalShell } from '@/components/ClientAdminModals';
 import toast from 'react-hot-toast';
 
 interface AccountType {
@@ -16,6 +18,81 @@ interface AccountType {
   swap_free: boolean;
   is_demo: boolean;
   is_active: boolean;
+  accounts_count?: number;
+}
+
+interface GroupAccount {
+  account_id: string;
+  account_number: string;
+  user_id: string;
+  name: string;
+  email: string;
+  balance: number;
+  equity: number;
+  leverage: number;
+  is_demo: boolean;
+  is_active: boolean;
+  created_at: string | null;
+}
+
+function GroupAccountsModal({ group, onClose }: { group: AccountType | null; onClose: () => void }) {
+  const [rows, setRows] = useState<GroupAccount[] | null>(null);
+  const [q, setQ] = useState('');
+  useEffect(() => {
+    if (!group) return;
+    setRows(null); setQ('');
+    adminApi.get<{ items: GroupAccount[] }>(`/account-types/${group.id}/accounts`)
+      .then((r) => setRows(r.items || []))
+      .catch((e) => { toast.error(e instanceof Error ? e.message : 'Failed to load accounts'); setRows([]); });
+  }, [group]);
+  const shown = (rows || []).filter((r) => {
+    const t = q.trim().toLowerCase();
+    return !t || r.account_number.toLowerCase().includes(t) || r.email.toLowerCase().includes(t) || r.name.toLowerCase().includes(t);
+  });
+  return (
+    <ModalShell open={!!group} onClose={onClose} title={group ? `${group.name} — accounts${rows ? ` (${rows.length})` : ''}` : ''} wide>
+      <input
+        className="w-full mb-3 text-sm py-2 px-3 bg-bg-input border border-border-primary rounded-md text-text-primary focus:outline-none focus:border-accent"
+        placeholder="Search account, name or email" value={q} onChange={(e) => setQ(e.target.value)}
+      />
+      {rows === null ? (
+        <div className="py-10 flex justify-center"><Loader2 className="animate-spin text-text-tertiary" size={20} /></div>
+      ) : shown.length === 0 ? (
+        <p className="py-8 text-center text-sm text-text-tertiary">No accounts</p>
+      ) : (
+        <div className="overflow-x-auto border border-border-primary rounded-md">
+          <table className="w-full text-xs">
+            <thead className="bg-bg-tertiary text-text-tertiary text-left">
+              <tr>
+                <th className="p-2 font-medium">Account</th>
+                <th className="p-2 font-medium">Client</th>
+                <th className="p-2 font-medium text-right">Balance</th>
+                <th className="p-2 font-medium text-right">Equity</th>
+                <th className="p-2 font-medium">Leverage</th>
+                <th className="p-2 font-medium">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((r) => (
+                <tr key={r.account_id} className="border-t border-border-primary hover:bg-bg-hover/40">
+                  <td className="p-2 font-mono">{r.account_number}{r.is_demo ? <span className="ml-1 text-xxs text-text-tertiary">demo</span> : null}</td>
+                  <td className="p-2">
+                    <Link href={`/users/${r.user_id}`} className="text-accent hover:underline">{r.name}</Link>
+                    <div className="text-xxs text-text-tertiary">{r.email}</div>
+                  </td>
+                  <td className="p-2 font-mono tabular-nums text-right">${r.balance.toFixed(2)}</td>
+                  <td className="p-2 font-mono tabular-nums text-right">${r.equity.toFixed(2)}</td>
+                  <td className="p-2 font-mono">1:{r.leverage}</td>
+                  <td className="p-2">{r.is_active ? <span className="text-success">Active</span> : <span className="text-danger">Inactive</span>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="mt-3 text-xxs text-text-tertiary">To move an account to another type, open the client and use Change type on that account.</p>
+    </ModalShell>
+  );
 }
 
 const EMPTY = {
@@ -32,6 +109,7 @@ const EMPTY = {
 
 export default function AccountTypesPage() {
   const [items, setItems] = useState<AccountType[]>([]);
+  const [viewGroup, setViewGroup] = useState<AccountType | null>(null);
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
@@ -174,6 +252,7 @@ export default function AccountTypesPage() {
                 <th className="p-2 font-medium">Comm / lot</th>
                 <th className="p-2 font-medium">Min dep.</th>
                 <th className="p-2 font-medium">Flags</th>
+                <th className="p-2 font-medium">Accounts</th>
                 <th className="p-2 font-medium w-24" />
               </tr>
             </thead>
@@ -193,6 +272,15 @@ export default function AccountTypesPage() {
                   <td className="p-2 text-xxs text-text-secondary">
                     {r.is_demo ? 'demo ' : ''}
                     {r.swap_free ? 'swap-free ' : ''}
+                  </td>
+                  <td className="p-2">
+                    <button
+                      type="button"
+                      onClick={() => setViewGroup(r)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-border-primary text-text-secondary hover:bg-bg-hover font-mono"
+                    >
+                      <Users size={12} /> {r.accounts_count ?? 0}
+                    </button>
                   </td>
                   <td className="p-2">
                     <div className="flex gap-1 justify-end">
@@ -335,6 +423,7 @@ export default function AccountTypesPage() {
           </div>
         </div>
       )}
+      <GroupAccountsModal group={viewGroup} onClose={() => setViewGroup(null)} />
     </div>
   );
 }

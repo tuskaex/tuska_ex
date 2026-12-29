@@ -42,6 +42,13 @@ export default function SubAdminDetailPage() {
   const [supportWa, setSupportWa] = useState('');
   const [brandColor, setBrandColor] = useState(DEFAULT_BRAND_COLOR);
   const [adminColor, setAdminColor] = useState(DEFAULT_BRAND_COLOR);
+  const [websiteOn, setWebsiteOn] = useState(false);
+  const [legalName, setLegalName] = useState('');
+  const [companyAddress, setCompanyAddress] = useState('');
+  const [siteHeadline, setSiteHeadline] = useState('');
+  const [siteSub, setSiteSub] = useState('');
+  const [siteAbout, setSiteAbout] = useState('');
+  const [siteTemplate, setSiteTemplate] = useState('');
   const [features, setFeatures] = useState<Record<string, boolean>>({});
 
   const fetchData = useCallback(async () => {
@@ -79,6 +86,13 @@ export default function SubAdminDetailPage() {
         setSupportWa(b.support_whatsapp || '');
         setBrandColor(b.brand_color || DEFAULT_BRAND_COLOR);
         setAdminColor(b.admin_color || b.brand_color || DEFAULT_BRAND_COLOR);
+        setWebsiteOn(!!b.website_enabled);
+        setLegalName(b.company_legal_name || '');
+        setCompanyAddress(b.company_address || '');
+        setSiteHeadline(b.website_headline || '');
+        setSiteSub(b.website_subheadline || '');
+        setSiteAbout(b.website_about || '');
+        setSiteTemplate(b.website_template || '');
       } catch {
         setBranding(null);
       }
@@ -608,6 +622,140 @@ export default function SubAdminDetailPage() {
               </p>
             )}
           </Panel>
+
+          {/* Their public website: a marketing site in their brand on their own
+              domain. Off, the domain opens straight on the login screen. */}
+          {branding && (
+            <Panel title="Website">
+              <div className="space-y-2.5">
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={websiteOn}
+                    onChange={(e) => setWebsiteOn(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="text-xs text-text-primary">
+                    Public website on their domain
+                    <span className="block text-xxs text-text-tertiary">
+                      Their own website — separate from the platform&apos;s, nothing of ours on it: home,
+                      markets with their live prices, their account types, platforms, about, contact and
+                      legal pages, in their name, logo and colour. Off: visitors go straight to login.
+                    </span>
+                  </span>
+                </label>
+                <input
+                  value={legalName}
+                  onChange={(e) => setLegalName(e.target.value)}
+                  placeholder="Company legal name — e.g. Apex Markets Ltd"
+                  maxLength={200}
+                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary"
+                />
+                <textarea
+                  value={companyAddress}
+                  onChange={(e) => setCompanyAddress(e.target.value)}
+                  placeholder="Registered address (shown on Contact and legal pages)"
+                  rows={2}
+                  maxLength={1000}
+                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary"
+                />
+                <input
+                  value={siteHeadline}
+                  onChange={(e) => setSiteHeadline(e.target.value)}
+                  placeholder="Home headline (optional) — e.g. Trade smarter with Apex"
+                  maxLength={120}
+                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary"
+                />
+                <input
+                  value={siteSub}
+                  onChange={(e) => setSiteSub(e.target.value)}
+                  placeholder="Home sub-headline (optional)"
+                  maxLength={300}
+                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary"
+                />
+                <textarea
+                  value={siteAbout}
+                  onChange={(e) => setSiteAbout(e.target.value)}
+                  placeholder="About us text (optional) — blank line between paragraphs"
+                  rows={4}
+                  maxLength={3000}
+                  className="w-full px-2.5 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary"
+                />
+                <div className="flex items-center gap-2">
+                  <select
+                    value={siteTemplate}
+                    onChange={(e) => setSiteTemplate(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary"
+                  >
+                    <option value="">Design: automatic (different for each broker)</option>
+                    <option value="light">Design: Light</option>
+                    <option value="dark">Design: Dark</option>
+                    <option value="bold">Design: Bold</option>
+                    <option value="minimal">Design: Minimal</option>
+                    <option value="soft">Design: Soft</option>
+                    <option value="corporate">Design: Corporate</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    title="Pick a new combination of headlines, texts and section order"
+                    onClick={() =>
+                      void run(async () => {
+                        await adminApi.put(`/sub-admins/${id}/branding`, {
+                          // The server moves them to the next unused variant number.
+                          website_reshuffle: true,
+                        });
+                      }, 'New content mix applied')
+                    }
+                    className="px-2.5 py-1.5 text-xs rounded-md border border-border-primary text-text-secondary disabled:opacity-50"
+                  >
+                    Shuffle content
+                  </button>
+                </div>
+                <p className="text-xxs text-text-tertiary">
+                  Each broker&apos;s site gets its own design, texts and section order automatically.
+                  Empty fields use the site&apos;s default wording. Support email and phone come from
+                  Branding above; the site is titled with the brand name.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        if (websiteOn && !brandName.trim()) {
+                          throw new Error('Set a brand name first — the website is titled with it');
+                        }
+                        await adminApi.put(`/sub-admins/${id}/branding`, {
+                          website_enabled: websiteOn,
+                          company_legal_name: legalName,
+                          company_address: companyAddress,
+                          website_headline: siteHeadline,
+                          website_subheadline: siteSub,
+                          website_about: siteAbout,
+                          website_template: siteTemplate,
+                        });
+                      }, websiteOn ? 'Website on' : 'Website saved')
+                    }
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md bg-accent text-white disabled:opacity-50"
+                  >
+                    <Save size={13} />
+                    Save website
+                  </button>
+                  {sub.domain?.served_hostnames?.[0] && branding.website_enabled && (
+                    <a
+                      href={`https://${sub.domain.served_hostnames[0]}/`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs text-accent hover:underline"
+                    >
+                      Open website
+                    </a>
+                  )}
+                </div>
+              </div>
+            </Panel>
+          )}
 
           <Panel title="Reset password">
             <div className="flex items-center gap-2">

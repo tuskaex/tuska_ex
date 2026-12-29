@@ -22,6 +22,7 @@ from packages.common.src.models import (
 from packages.common.src.notify import create_notification
 from packages.common.src import corecen_trade_client
 from packages.common.src import lp_router
+from packages.common.src.user_spread import account_quote
 from packages.common.src.engine_lock import engine_lock
 from ..services import wallet_service
 
@@ -122,6 +123,8 @@ class SLTPEngine:
             if positions:
                 logger.info("Checking %d positions with SL/TP", len(positions))
 
+            account_users: dict = {}
+
             for pos in positions:
                 symbol = pos.instrument.symbol if pos.instrument else None
                 if not symbol or symbol not in self._prices:
@@ -134,22 +137,38 @@ class SLTPEngine:
                     continue
                 bid = Decimal(str(tick["bid"]))
                 ask = Decimal(str(tick["ask"]))
+                # Trigger on the quote the account sees and closes at: its own
+                # spread rule (USER_SPREAD_AT_EXECUTION), else its sub-broker's
+                # quote (tenant_quotes), else the platform broadcast.
+                acct_ids = account_users.get(pos.account_id)
+                if acct_ids is None:
+                    acct_row = await db.get(TradingAccount, pos.account_id)
+                    acct_ids = account_users[pos.account_id] = (
+                        (acct_row.user_id, acct_row.account_group_id) if acct_row else False)
+                if acct_ids:
+                    bid, ask = await account_quote(db, acct_ids[0], acct_ids[1], symbol, bid, ask)
                 side = _side_val(pos.side)
 
                 triggered = None
 
+                # Triggered on the closing quote alone, as in MT5. These used
+                # to also require a buy's SL below its open price (sell: above)
+                # and a buy's TP above it, so a stop moved to break-even or
+                # into profit, which modify deliberately accepts
+                # (check_sltp_levels validates against the current price),
+                # could never fire and the position ran on past its stop.
                 if pos.stop_loss:
                     sl = Decimal(str(pos.stop_loss))
-                    if side == "buy" and sl < pos.open_price and bid <= sl:
+                    if side == "buy" and bid <= sl:
                         triggered = "sl"
-                    elif side == "sell" and sl > pos.open_price and ask >= sl:
+                    elif side == "sell" and ask >= sl:
                         triggered = "sl"
 
                 if not triggered and pos.take_profit:
                     tp = Decimal(str(pos.take_profit))
-                    if side == "buy" and tp > pos.open_price and bid >= tp:
+                    if side == "buy" and bid >= tp:
                         triggered = "tp"
-                    elif side == "sell" and tp < pos.open_price and ask <= tp:
+                    elif side == "sell" and ask <= tp:
                         triggered = "tp"
 
                 if triggered:

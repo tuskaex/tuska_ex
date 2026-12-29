@@ -43,6 +43,9 @@ interface Position {
   book_type?: string;
   is_demo?: boolean;
   is_lp_forwarded?: boolean;
+  /** Quote-currency P&L x pnl_factor = USD (1 for xxxUSD). From the API. */
+  pnl_factor?: number | null;
+  digits?: number | null;
 }
 
 interface PendingOrder {
@@ -264,6 +267,7 @@ export default function TradesPage() {
   const [createType, setCreateType] = useState('market');
   const [createLots, setCreateLots] = useState('');
   const [createPrice, setCreatePrice] = useState('');
+  const [createOpenTime, setCreateOpenTime] = useState('');
   const [createSl, setCreateSl] = useState('');
   const [createTp, setCreateTp] = useState('');
   const [createReason, setCreateReason] = useState('');
@@ -384,6 +388,58 @@ export default function TradesPage() {
     setOpenActionsId(null);
   };
 
+  // ── Pending order edit / delete ──
+  const [orderEdit, setOrderEdit] = useState<PendingOrder | null>(null);
+  const [orderDelete, setOrderDelete] = useState<PendingOrder | null>(null);
+  const [oePrice, setOePrice] = useState('');
+  const [oeSl, setOeSl] = useState('');
+  const [oeTp, setOeTp] = useState('');
+  const [oeLots, setOeLots] = useState('');
+  const [oeReason, setOeReason] = useState('');
+  const [oeBusy, setOeBusy] = useState(false);
+  const openOrderEdit = (o: PendingOrder) => {
+    setOrderEdit(o);
+    setOePrice(o.price != null ? String(o.price) : '');
+    setOeSl(o.stop_loss != null ? String(o.stop_loss) : '');
+    setOeTp(o.take_profit != null ? String(o.take_profit) : '');
+    setOeLots(String(o.lots ?? ''));
+    setOeReason('');
+  };
+  const submitOrderEdit = async () => {
+    if (!orderEdit) return;
+    setOeBusy(true);
+    try {
+      await adminApi.put(`/trades/order/${orderEdit.id}`, {
+        price: oePrice ? parseFloat(oePrice) : null,
+        stop_loss: oeSl ? parseFloat(oeSl) : 0,
+        take_profit: oeTp ? parseFloat(oeTp) : 0,
+        lots: oeLots ? parseFloat(oeLots) : null,
+        reason: oeReason || null,
+      });
+      toast.success('Pending order updated');
+      setOrderEdit(null);
+      fetchOrders();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to update order');
+    } finally {
+      setOeBusy(false);
+    }
+  };
+  const submitOrderDelete = async () => {
+    if (!orderDelete) return;
+    setOeBusy(true);
+    try {
+      await adminApi.delete(`/trades/order/${orderDelete.id}`);
+      toast.success('Pending order deleted');
+      setOrderDelete(null);
+      fetchOrders();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to delete order');
+    } finally {
+      setOeBusy(false);
+    }
+  };
+
   const openCloseModal = (pos: Position) => {
     setSelectedPosition(pos);
     setActionReason('');
@@ -404,6 +460,7 @@ export default function TradesPage() {
     setCreateType('market');
     setCreateLots('');
     setCreatePrice('');
+    setCreateOpenTime('');
     setCreateSl('');
     setCreateTp('');
     setCreateReason('');
@@ -521,6 +578,12 @@ export default function TradesPage() {
       };
       if (createInstrumentId) body.instrument_id = createInstrumentId;
       if (createPrice) body.price = parseFloat(createPrice);
+      if (createOpenTime) {
+        const t = new Date(createOpenTime); // datetime-local is the admin's local time
+        if (isNaN(t.getTime())) { toast.error('Invalid open time'); setModalSubmitting(false); return; }
+        if (t.getTime() > Date.now() + 60000) { toast.error('Open time cannot be in the future'); setModalSubmitting(false); return; }
+        body.open_time = t.toISOString();
+      }
       if (createSl) body.stop_loss = parseFloat(createSl);
       if (createTp) body.take_profit = parseFloat(createTp);
       if (applyToAllUsers) {
@@ -649,7 +712,8 @@ export default function TradesPage() {
                       const tick = p.instrument_symbol ? pricesRef.current[p.instrument_symbol] : null;
                       const isBuy = p.side?.toLowerCase() === 'buy';
                       const currentPrice = tick ? (isBuy ? tick.bid : tick.ask) : null;
-                      const spread = tick ? ((tick.ask - tick.bid) * 100000).toFixed(1) : '—';
+                      const digits = p.digits ?? 5;
+                      const spread = tick ? Math.round((tick.ask - tick.bid) * Math.pow(10, digits)).toString() : '—';
                       // Authoritative value from the API (admin's
                       // trade_service.list_positions surfaces the DB
                       // contract_size). Fallback table is for legacy
@@ -663,8 +727,10 @@ export default function TradesPage() {
                           : p.instrument_symbol?.match(/OIL/) ? 1000
                           : p.instrument_symbol?.match(/US30|US500|NAS/) ? 1
                           : 100000);
+                      // In USD: the quote-currency move times the API's conversion
+                      // factor (USDJPY, EURGBP, ... are not in dollars otherwise).
                       const livePnl = currentPrice
-                        ? (isBuy ? (currentPrice - p.open_price) : (p.open_price - currentPrice)) * p.lots * contractSize
+                        ? (isBuy ? (currentPrice - p.open_price) : (p.open_price - currentPrice)) * p.lots * contractSize * (p.pnl_factor ?? 1)
                         : p.profit || 0;
                       return (
                       <tr key={p.id} className={cn('border-b border-border-primary/50 transition-fast hover:bg-bg-hover', livePnl > 0 && 'bg-success/[0.03]', livePnl < 0 && 'bg-danger/[0.03]')}>
@@ -673,7 +739,7 @@ export default function TradesPage() {
                         <td className="px-3 py-2"><span className={cn('text-xs font-bold', isBuy ? 'text-buy' : 'text-sell')}>{p.side?.toUpperCase()}</span></td>
                         <td className="px-3 py-2 text-xs text-text-primary font-mono tabular-nums">{p.lots}</td>
                         <td className="px-3 py-2 text-xs text-text-secondary font-mono tabular-nums">{p.open_price}</td>
-                        <td className="px-3 py-2 text-xs text-text-primary font-mono tabular-nums font-medium">{currentPrice?.toFixed(5) || '—'}</td>
+                        <td className="px-3 py-2 text-xs text-text-primary font-mono tabular-nums font-medium">{currentPrice != null ? currentPrice.toFixed(digits) : '—'}</td>
                         <td className="px-3 py-2 text-xxs text-text-tertiary font-mono tabular-nums">{spread}</td>
                         <td className={cn('px-3 py-2 text-xs font-mono tabular-nums font-bold', livePnl >= 0 ? 'text-success' : 'text-danger')}>
                           {livePnl >= 0 ? '+' : ''}{formatMoney(livePnl)}
@@ -722,8 +788,8 @@ export default function TradesPage() {
                 <table className="w-full min-w-[900px]">
                   <thead>
                     <tr className="border-b border-border-primary bg-bg-tertiary/40">
-                      {['ID', 'User', 'Symbol', 'Side', 'Type', 'Lots', 'Price', 'Trigger', 'Status', 'Created'].map(c => (
-                        <th key={c} className={cn('text-left px-4 py-2.5 text-xxs font-medium text-text-tertiary uppercase tracking-wide', ['Lots', 'Price', 'Trigger'].includes(c) && 'text-right')}>{c}</th>
+                      {['ID', 'User', 'Symbol', 'Side', 'Type', 'Lots', 'Price', 'SL', 'TP', 'Status', 'Created', ''].map(c => (
+                        <th key={c} className={cn('text-left px-4 py-2.5 text-xxs font-medium text-text-tertiary uppercase tracking-wide', ['Lots', 'Price', 'SL', 'TP'].includes(c) && 'text-right')}>{c}</th>
                       ))}
                     </tr>
                   </thead>
@@ -743,15 +809,28 @@ export default function TradesPage() {
                         <td className="px-4 py-2.5 text-xs text-text-secondary capitalize">{o.order_type?.replace('_', ' ')}</td>
                         <td className="px-4 py-2.5 text-xs text-text-primary text-right font-mono tabular-nums">{o.lots}</td>
                         <td className="px-4 py-2.5 text-xs text-text-secondary text-right font-mono tabular-nums">{o.price || '—'}</td>
-                        <td className="px-4 py-2.5 text-xs text-text-secondary text-right font-mono tabular-nums">{o.filled_price || '—'}</td>
+                        <td className="px-4 py-2.5 text-xs text-sell text-right font-mono tabular-nums">{o.stop_loss || '—'}</td>
+                        <td className="px-4 py-2.5 text-xs text-accent text-right font-mono tabular-nums">{o.take_profit || '—'}</td>
                         <td className="px-4 py-2.5"><span className={cn('inline-flex px-1.5 py-0.5 rounded-sm text-xxs font-medium bg-warning/15 text-warning')}>{o.status}</span></td>
                         <td className="px-4 py-2.5 text-xxs text-text-tertiary font-mono tabular-nums">{formatDate(o.created_at)}</td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          {o.status?.toLowerCase() === 'pending' && (
+                            <div className="flex items-center gap-1">
+                              <button onClick={() => openOrderEdit(o)} className="px-2 py-1 text-xxs font-medium text-text-secondary bg-bg-hover border border-border-primary rounded hover:text-accent hover:border-accent/30 transition-fast" title="Edit pending order">
+                                <Edit3 size={11} className="inline mr-0.5" />Edit
+                              </button>
+                              <button onClick={() => setOrderDelete(o)} className="px-2 py-1 text-xxs font-medium text-sell bg-sell/10 border border-sell/20 rounded hover:bg-sell/20 transition-fast" title="Delete pending order">
+                                <Trash2 size={11} className="inline mr-0.5" />Delete
+                              </button>
+                            </div>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              {ordersLoading && <TableSkeleton cols={10} />}
+              {ordersLoading && <TableSkeleton cols={12} />}
               {!ordersLoading && orders.length === 0 && (
                 <div className="px-4 py-12 text-center text-xs text-text-tertiary">No pending orders</div>
               )}
@@ -826,6 +905,55 @@ export default function TradesPage() {
       </div>
 
       {/* Modify Position Modal */}
+      <Modal open={!!orderEdit} onClose={() => setOrderEdit(null)} title={`Edit pending — ${orderEdit?.instrument_symbol ?? ''} ${orderEdit?.side?.toUpperCase() ?? ''} ${orderEdit?.order_type?.replace('_', ' ') ?? ''}`}>
+        <div className="space-y-3">
+          <p className="text-xxs text-text-tertiary">{orderEdit?.user_email || orderEdit?.account_number} · leave SL / TP empty to remove them</p>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xxs text-text-tertiary mb-1">Price</label>
+              <input type="number" step="any" value={oePrice} onChange={e => setOePrice(e.target.value)} className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent transition-fast" />
+            </div>
+            <div>
+              <label className="block text-xxs text-text-tertiary mb-1">Lots</label>
+              <input type="number" step="any" value={oeLots} onChange={e => setOeLots(e.target.value)} className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent transition-fast" />
+            </div>
+            <div>
+              <label className="block text-xxs text-text-tertiary mb-1">Stop Loss</label>
+              <input type="number" step="any" value={oeSl} onChange={e => setOeSl(e.target.value)} className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent transition-fast" />
+            </div>
+            <div>
+              <label className="block text-xxs text-text-tertiary mb-1">Take Profit</label>
+              <input type="number" step="any" value={oeTp} onChange={e => setOeTp(e.target.value)} className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent transition-fast" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xxs text-text-tertiary mb-1">Reason</label>
+            <input value={oeReason} onChange={e => setOeReason(e.target.value)} placeholder="Optional — saved in the audit log" className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md placeholder:text-text-tertiary focus:border-accent transition-fast" />
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button onClick={() => setOrderEdit(null)} className="px-3 py-1.5 rounded-md text-xs font-medium text-text-secondary border border-border-primary hover:bg-bg-hover transition-fast">Cancel</button>
+            <button onClick={submitOrderEdit} disabled={oeBusy} className="px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-accent hover:bg-accent-dark disabled:opacity-50 transition-fast inline-flex items-center gap-1.5">
+              {oeBusy && <Loader2 size={12} className="animate-spin" />}Save
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={!!orderDelete} onClose={() => setOrderDelete(null)} title="Delete pending order">
+        <div className="space-y-4">
+          <p className="text-sm text-text-secondary">
+            Delete {orderDelete?.side?.toUpperCase()} {orderDelete?.order_type?.replace('_', ' ')} {orderDelete?.lots} lots {orderDelete?.instrument_symbol} @ {orderDelete?.price}
+            {' '}for {orderDelete?.user_email || orderDelete?.account_number}? It will not be filled; the client sees it as cancelled.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button onClick={() => setOrderDelete(null)} className="px-3 py-1.5 rounded-md text-xs font-medium text-text-secondary border border-border-primary hover:bg-bg-hover transition-fast">Cancel</button>
+            <button onClick={submitOrderDelete} disabled={oeBusy} className="px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-danger hover:bg-sell-light disabled:opacity-50 transition-fast inline-flex items-center gap-1.5">
+              {oeBusy && <Loader2 size={12} className="animate-spin" />}Delete order
+            </button>
+          </div>
+        </div>
+      </Modal>
+
       <Modal open={modalType === 'modify'} onClose={closeModal} title={`Edit — ${selectedPosition?.instrument_symbol} ${selectedPosition?.side?.toUpperCase()} ${selectedPosition?.lots} lots`} wide>
         <div className="space-y-3">
           {selectedPosition && (() => {
@@ -1152,6 +1280,12 @@ export default function TradesPage() {
                 <input type="number" step="any" value={createPrice} onChange={e => setCreatePrice(e.target.value)} placeholder={placeholder} className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums placeholder:text-text-tertiary focus:border-accent transition-fast" />
               );
             })()}
+          </div>
+
+          <div>
+            <label className="block text-xxs text-text-tertiary mb-1">Open time (optional — your local time, empty = now)</label>
+            <input type="datetime-local" step={1} value={createOpenTime} onChange={e => setCreateOpenTime(e.target.value)} className="w-full px-3 py-2 text-xs bg-bg-input border border-border-primary rounded-md font-mono tabular-nums focus:border-accent transition-fast" />
+            <p className="mt-1 text-xxs text-text-tertiary">With a price and time, the trade opens at that price; P&amp;L then runs automatically from the live price. Swap starts from the next rollover.</p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

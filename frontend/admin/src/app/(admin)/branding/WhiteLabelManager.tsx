@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { Loader2, Pencil, Upload, Trash2, Save, X, ExternalLink, Ban, CheckCircle2, Globe } from 'lucide-react';
+import { Loader2, Pencil, Upload, Trash2, Save, X, ExternalLink, Ban, CheckCircle2, Globe, Search } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { adminApi } from '@/lib/api';
 import { adminMediaSrc } from '@/lib/mediaSrc';
@@ -36,15 +36,37 @@ export default function WhiteLabelManager({
   onChanged: () => void;
 }) {
   const [editing, setEditing] = useState<SubAdmin | null>(null);
+  const [search, setSearch] = useState('');
+
+  const q = search.trim().toLowerCase();
+  const shown = q
+    ? tenants.filter((t) =>
+        [t.brand_name, t.full_name, t.email, t.code, t.domain?.custom_domain, t.status]
+          .some((v) => v && v.toLowerCase().includes(q)),
+      )
+    : tenants;
 
   return (
     <section className="bg-bg-secondary border border-accent/40 rounded-md">
-      <div className="px-4 py-3 border-b border-border-primary">
-        <h2 className="text-sm font-semibold text-text-primary">White-label brokers</h2>
-        <p className="text-xxs text-text-tertiary mt-0.5">
-          Every white-labelled sub-broker. Edit their logo, name, colours, support details,
-          domain, permissions and client features from here.
-        </p>
+      <div className="px-4 py-3 border-b border-border-primary flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-text-primary">White-label brokers</h2>
+          <p className="text-xxs text-text-tertiary mt-0.5">
+            Every white-labelled sub-broker. Edit their logo, name, colours, support details,
+            domain, permissions and client features from here.
+          </p>
+        </div>
+        {tenants.length > 0 && (
+          <div className="relative w-full sm:w-64">
+            <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-tertiary" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search broker, email, code or domain"
+              className="w-full pl-8 pr-3 py-1.5 text-xs rounded-md bg-bg-tertiary border border-border-primary text-text-primary placeholder:text-text-tertiary"
+            />
+          </div>
+        )}
       </div>
 
       {tenants.length === 0 ? (
@@ -52,6 +74,8 @@ export default function WhiteLabelManager({
           No sub-brokers yet. Create one under{' '}
           <Link href="/sub-admins" className="text-accent hover:underline">Sub-brokers</Link>.
         </p>
+      ) : shown.length === 0 ? (
+        <p className="px-4 py-6 text-xs text-text-tertiary">No broker matches &ldquo;{search.trim()}&rdquo;.</p>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
@@ -66,7 +90,7 @@ export default function WhiteLabelManager({
               </tr>
             </thead>
             <tbody className="divide-y divide-border-primary">
-              {tenants.map((t) => {
+              {shown.map((t) => {
                 const logo = adminMediaSrc(t.logo_url);
                 const live = t.domain?.status === 'READY';
                 return (
@@ -393,6 +417,7 @@ function EditBroker({
                 label="Domain"
                 value={domainInfo?.custom_domain ? `${domainInfo.custom_domain} (${domainInfo.status || 'not live'})` : 'Not connected'}
               />
+              {domainInfo?.site_url && <Detail label="Website URL" value={domainInfo.site_url} />}
               <Detail label="User panel URL" value={domainInfo?.app_url || '—'} />
               <Detail label="Admin panel URL" value={domainInfo?.admin_url || '—'} />
               <Detail label="Referral link" value={branding?.referral_link || '—'} mono />
@@ -484,13 +509,17 @@ function EditBroker({
                 <input value={domain} onChange={(e) => setDomain(e.target.value.trim().toLowerCase())} placeholder="broker.com" className={inputCls} />
               </Field>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field label="App subdomain (blank = site on the domain itself)">
-                  <input value={appSub} onChange={(e) => setAppSub(e.target.value.trim().toLowerCase())} placeholder="e.g. app" className={inputCls} />
+                <Field label="User panel subdomain (blank = on the domain itself)">
+                  <input value={appSub} onChange={(e) => setAppSub(e.target.value.trim().toLowerCase())} placeholder="e.g. trade" className={inputCls} />
                 </Field>
                 <Field label="Admin panel subdomain">
                   <input value={adminSub} onChange={(e) => setAdminSub(e.target.value.trim().toLowerCase())} placeholder="admin" className={inputCls} />
                 </Field>
               </div>
+              <p className="text-xxs text-text-tertiary -mt-1">
+                With a user panel subdomain (e.g. trade) and the broker&apos;s website switched on, the website
+                opens on the domain itself, sign-in and trading on trade.domain, and their admin panel on admin.domain.
+              </p>
               {domainInfo?.custom_domain && (
                 <div className="rounded-md border border-border-primary bg-bg-tertiary p-3 text-xxs text-text-secondary space-y-1">
                   <p className="flex items-center gap-1.5 text-text-primary font-medium">
@@ -499,6 +528,7 @@ function EditBroker({
                       {domainInfo.status || 'not live'}
                     </span>
                   </p>
+                  {domainInfo.site_url && <p>Website: {domainInfo.site_url}</p>}
                   {domainInfo.app_url && <p>User panel: {domainInfo.app_url}</p>}
                   {domainInfo.admin_url && <p>Admin panel: {domainInfo.admin_url}</p>}
                   {domainInfo.last_error ? (
