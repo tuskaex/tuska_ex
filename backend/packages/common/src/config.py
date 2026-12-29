@@ -152,6 +152,12 @@ class Settings(BaseSettings):
     LP_ROUTER_URL: str = "http://host.docker.internal:9311"
     LP_ROUTER_TOKEN: str = ""
     LP_ROUTING_TIMEOUT_SEC: int = 10
+    # Fernet key that encrypts LP connection passwords in lp_connections
+    # (admin panel → LP Connection). Generate: Fernet.generate_key().
+    LP_SECRETS_KEY: str = ""
+    # Where market-data asks which LP is active (its pricing session follows
+    # Admin → LP Connection): the gateway, on the Docker network.
+    LP_CONFIG_BASE_URL: str = "http://gateway:8000"
 
     # PrimeXM trading session (the "Trading" block of the same JSON), held by
     # the lp-bridge service. It logs on and stays connected; it sends no orders.

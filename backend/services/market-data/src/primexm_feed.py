@@ -204,19 +204,17 @@ class PrimeXMFeed:
     ) -> None:
         self._wanted = symbols
         self._aliases = {**ALIASES, **(extra_aliases or {})}
-        self._session = FixSession(
-            name="primexm-pricing",
-            host=host,
-            port=port,
-            sender_comp_id=sender_comp_id,
-            target_comp_id=target_comp_id,
-            username=username,
-            password=password,
-            use_ssl=use_ssl,
-            reset_on_logon=True,
-            heartbeat_sec=heartbeat_sec,
-            on_message=self._on_message,
-            on_logon=self._on_logon,
+        self._heartbeat_sec = heartbeat_sec
+        # The admin panel's LP Connection page can switch this feed to another
+        # LP (reconfigure()). Each connection is one generation: callbacks of
+        # an older one are ignored, so a late message of the previous LP
+        # can't touch the new LP's book.
+        self._gen = 0
+        self._closed = False
+        self._session_changed = asyncio.Event()
+        self._session: Optional[FixSession] = self._new_session(
+            host=host, port=port, sender_comp_id=sender_comp_id, target_comp_id=target_comp_id,
+            username=username, password=password, use_ssl=use_ssl,
         )
         self._book = QuoteBook()
         self._req_symbol: Dict[str, str] = {}  # MDReqID → platform symbol
@@ -240,6 +238,70 @@ class PrimeXMFeed:
     def current_prices(self) -> dict:
         return {}
 
+    def _new_session(self, *, host: str, port: int, sender_comp_id: str, target_comp_id: str,
+                     username: str, password: str, use_ssl: bool) -> FixSession:
+        gen = self._gen
+
+        def current(fn):
+            async def cb(*args):
+                if gen == self._gen:
+                    await fn(*args)
+            return cb
+
+        return FixSession(
+            name="primexm-pricing",
+            host=host,
+            port=int(port),
+            sender_comp_id=sender_comp_id,
+            target_comp_id=target_comp_id,
+            username=username,
+            password=password,
+            use_ssl=bool(use_ssl),
+            reset_on_logon=True,
+            heartbeat_sec=self._heartbeat_sec,
+            on_message=current(self._on_message),
+            on_logon=current(self._on_logon),
+        )
+
+    @property
+    def logged_on(self) -> bool:
+        return bool(self._session and self._session.logged_on)
+
+    @property
+    def connection(self) -> str:
+        """Where the feed connects now, for logs and the admin panel."""
+        s = self._session
+        return f"{s.sender_comp_id}@{s.host}:{s.port}" if s else "none"
+
+    def symbols_live(self, within_sec: float = 30.0) -> int:
+        now = time.monotonic()
+        return sum(1 for t in self._last_quote_by_symbol.values() if now - t < within_sec)
+
+    async def reconfigure(self, params: Optional[dict]) -> None:
+        """Switch to another LP's pricing session (params: host, port,
+        sender_comp_id, target_comp_id, username, password, use_ssl), or
+        stop pricing (None). The old session logs out; quotes, subscriptions
+        and the per-symbol "is quoting" state of the old LP are dropped, so
+        side feeds cover crypto until the new LP quotes."""
+        old = self._session
+        self._gen += 1
+        if self._security_list_task:
+            self._security_list_task.cancel()
+            self._security_list_task = None
+        self._book.clear()
+        self._req_symbol.clear()
+        self._pxm_offered.clear()
+        self._rejected.clear()
+        self._last_quote_by_symbol.clear()
+        self._pending.clear()
+        self._last_quote_mono = time.monotonic()
+        self._session = self._new_session(**params) if params else None
+        self._session_changed.set()
+        logger.warning("PrimeXM pricing: switching to %s", self.connection)
+        if old is not None:
+            with contextlib.suppress(Exception):
+                await old.stop()
+
     def is_quoting(self, symbol: str, within_sec: float = 30.0) -> bool:
         """True while the LP is actually streaming `symbol`. A subscription
         alone isn't enough: XCore accepts some (ETH on the live taker) and then
@@ -248,20 +310,32 @@ class PrimeXMFeed:
         return t is not None and time.monotonic() - t < within_sec
 
     async def start(self) -> None:
-        logger.info("PrimeXM pricing feed starting (%s:%s)", self._session.host, self._session.port)
+        logger.info("PrimeXM pricing feed starting (%s)", self.connection)
         self._watchdog_task = asyncio.create_task(self._silence_watchdog(), name="primexm-watchdog")
         try:
-            await self._session.run_forever()
+            while not self._closed:
+                session = self._session
+                if session is None:  # pricing stopped (no active LP): wait for one
+                    self._session_changed.clear()
+                    if self._session is None and not self._closed:
+                        await self._session_changed.wait()
+                    continue
+                await session.run_forever()
+                # run_forever returns only after stop(): either the feed is
+                # closing, or reconfigure() put another session in its place.
         except asyncio.CancelledError:
             pass
 
     async def stop(self) -> None:
+        self._closed = True
+        self._session_changed.set()
         for t in (self._watchdog_task, self._security_list_task):
             if t:
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
-        await self._session.stop()
+        if self._session is not None:
+            await self._session.stop()
         logger.info("PrimeXM pricing feed stopped")
 
     async def get_tick(self) -> Optional[dict]:
@@ -380,7 +454,8 @@ class PrimeXMFeed:
 
         while True:
             await asyncio.sleep(60.0)
-            if not self._session.logged_on:
+            session = self._session
+            if session is None or not session.logged_on:
                 continue
             gap = time.monotonic() - self._last_quote_mono
             if gap < DATA_SILENCE_SEC:
@@ -393,4 +468,4 @@ class PrimeXMFeed:
                 continue
             logger.error("PrimeXM: no quotes for %.0fs with the market open — reconnecting", gap)
             self._last_quote_mono = time.monotonic()
-            await self._session.disconnect()
+            await session.disconnect()
