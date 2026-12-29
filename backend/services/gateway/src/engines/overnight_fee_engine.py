@@ -75,8 +75,12 @@ class OvernightFeeEngine:
                     if is_leader:
                         async with AsyncSessionLocal() as db:
                             n = await charge_due_positions(db)
+                            # Commit even when nothing was booked: positions
+                            # with no rule (or exempt) still move last_swap_at
+                            # to the rollover just passed, so a rule added later
+                            # never books nights from before it existed.
+                            await db.commit()
                             if n:
-                                await db.commit()
                                 logger.info("Swap: booked %d position-rollovers", n)
             except Exception as e:
                 logger.error("Swap engine error: %s", e, exc_info=True)
