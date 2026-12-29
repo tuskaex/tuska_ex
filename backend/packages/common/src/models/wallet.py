@@ -253,7 +253,7 @@ class SwapConfig(Base):
     account_group_id = Column(UUID(as_uuid=True), ForeignKey("account_groups.id"))
     swap_long = Column(Numeric(18, 8), default=0)
     swap_short = Column(Numeric(18, 8), default=0)
-    triple_swap_day = Column(Integer, default=3)
+    triple_swap_day = Column(Integer, default=2)  # Wednesday (0 = Monday), MT4's default
     swap_free = Column(Boolean, default=False)
     # NULL = a platform row; otherwise the sub-broker whose clients it applies to.
     owner_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)

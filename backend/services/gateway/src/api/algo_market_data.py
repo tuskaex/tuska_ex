@@ -448,10 +448,23 @@ async def algo_prices_ws(websocket: WebSocket) -> None:
 
     drain_task = asyncio.create_task(_drain_client())
 
+    # Per-account spread (USER_SPREAD_AT_EXECUTION): the terminal shows the
+    # quote this account fills at. Empty map = its usual quote.
+    from packages.common.src.user_spread import user_spread_cache, rewrite_tick as account_rewrite_tick
+    overrides: dict = {}
+    overrides_at = -1e9
+
     try:
         loop = asyncio.get_event_loop()
         last_ping = loop.time()
         while not client_gone.is_set():
+            if loop.time() - overrides_at >= 10:
+                try:
+                    overrides = await user_spread_cache.for_account(account_number=account_number)
+                except Exception as exc:
+                    logger.warning("algo stream: per-account spread unavailable: %s", exc)
+                    overrides = {}
+                overrides_at = loop.time()
             # Send the NEWEST tick per symbol, not every tick in order — the
             # same conflation /ws/prices does for the web terminal and the app.
             # Relaying one by one meant any client a little slower than the
@@ -474,6 +487,16 @@ async def algo_prices_ws(websocket: WebSocket) -> None:
                         pass
                 message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.0)
             ticks = list(latest.values())
+            own_ticks = []
+            if ticks and overrides:
+                rest = []
+                for t in ticks:
+                    try:
+                        r = account_rewrite_tick(overrides, t)
+                    except (TypeError, ValueError, AttributeError):
+                        r = None
+                    (own_ticks.append(r) if r is not None else rest.append(t))
+                ticks = rest
             if ticks and ws_owner is not None:
                 # A sub-broker's client: re-quote with their own spread
                 # (tenant_quotes), one session per pass, not per tick.
@@ -481,6 +504,7 @@ async def algo_prices_ws(websocket: WebSocket) -> None:
                 async with AsyncSessionLocal() as db:
                     if await tenant_quotes.owner_has_spreads(db, ws_owner):
                         ticks = [await tenant_quotes.rewrite_tick(db, ws_owner, t) for t in ticks]
+            ticks = own_ticks + ticks
             for tick in ticks:
                 tick["type"] = "tick"
                 await websocket.send_json(tick)

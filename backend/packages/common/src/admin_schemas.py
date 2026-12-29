@@ -436,7 +436,7 @@ class SwapConfigIn(BaseModel):
     account_group_id: Optional[str] = None
     swap_long: float = 0
     swap_short: float = 0
-    triple_swap_day: int = 3
+    triple_swap_day: int = 2  # Wednesday (0 = Monday), MT4's default
     swap_free: bool = False
     is_enabled: bool = True
 

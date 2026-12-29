@@ -22,7 +22,7 @@ from packages.common.src.models import (
 from packages.common.src.notify import create_notification
 from packages.common.src import corecen_trade_client
 from packages.common.src import lp_router
-from packages.common.src import tenant_quotes
+from packages.common.src.user_spread import account_quote
 from packages.common.src.engine_lock import engine_lock
 from ..services import wallet_service
 
@@ -137,14 +137,16 @@ class SLTPEngine:
                     continue
                 bid = Decimal(str(tick["bid"]))
                 ask = Decimal(str(tick["ask"]))
-                # A sub-broker's own spread: trigger on the quote their client
-                # sees (tenant_quotes), not the platform broadcast.
-                acct_user = account_users.get(pos.account_id)
-                if acct_user is None:
+                # Trigger on the quote the account sees and closes at: its own
+                # spread rule (USER_SPREAD_AT_EXECUTION), else its sub-broker's
+                # quote (tenant_quotes), else the platform broadcast.
+                acct_ids = account_users.get(pos.account_id)
+                if acct_ids is None:
                     acct_row = await db.get(TradingAccount, pos.account_id)
-                    acct_user = account_users[pos.account_id] = (acct_row.user_id if acct_row else False)
-                if acct_user:
-                    bid, ask = await tenant_quotes.client_quote(db, acct_user, symbol, bid, ask)
+                    acct_ids = account_users[pos.account_id] = (
+                        (acct_row.user_id, acct_row.account_group_id) if acct_row else False)
+                if acct_ids:
+                    bid, ask = await account_quote(db, acct_ids[0], acct_ids[1], symbol, bid, ask)
                 side = _side_val(pos.side)
 
                 triggered = None

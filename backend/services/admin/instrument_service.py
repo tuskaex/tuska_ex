@@ -342,7 +342,7 @@ async def upsert_instrument_config(
                     owner_admin_id=owner,
                     swap_long=Decimal(str(sl)) if sl is not None else Decimal("0"),
                     swap_short=Decimal(str(ss)) if ss is not None else Decimal("0"),
-                    triple_swap_day=body.get("triple_swap_day", 3),
+                    triple_swap_day=body.get("triple_swap_day", 2),
                     swap_free=sf,
                     is_enabled=True,
                 )

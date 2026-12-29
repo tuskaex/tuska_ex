@@ -192,8 +192,8 @@ async def _open_trade(body: AlgoTradeRequest, symbol: str, account: TradingAccou
 
     tick = json.loads(tick_data)
     side = body.action.lower()
-    from packages.common.src import tenant_quotes
-    t_bid, t_ask = await tenant_quotes.client_quote(db, account.user_id, symbol, tick["bid"], tick["ask"])
+    from packages.common.src.user_spread import account_quote
+    t_bid, t_ask = await account_quote(db, account.user_id, account.account_group_id, symbol, tick["bid"], tick["ask"])
     fill_price = t_ask if side == "buy" else t_bid
     contract_size = instrument.contract_size or Decimal("100000")
     required_margin = lots * contract_size * fill_price / Decimal(str(account.leverage))
@@ -294,8 +294,9 @@ async def _close_trades(symbol: str, account: TradingAccount, key_row: AlgoApiKe
             continue
 
         sv = pos.side.value if hasattr(pos.side, "value") else str(pos.side)
-        from packages.common.src import tenant_quotes
-        c_bid, c_ask = await tenant_quotes.client_quote(db, account.user_id, instrument.symbol, tick["bid"], tick["ask"])
+        from packages.common.src.user_spread import account_quote
+        c_bid, c_ask = await account_quote(db, account.user_id, account.account_group_id,
+                                           instrument.symbol, tick["bid"], tick["ask"])
         close_price = c_bid if sv == "buy" else c_ask
         contract_size = instrument.contract_size or Decimal("100000")
 

@@ -153,9 +153,20 @@ async def get_all_prices(
     prices = await instrument_service.get_all_prices()
     if user_id is not None:
         from packages.common.src import tenant_quotes
+        from packages.common.src.user_spread import user_spread_cache, rewrite_tick as account_rewrite_tick
+        # Own per-account spread first (USER_SPREAD_AT_EXECUTION), from the
+        # broadcast tick; the rest get the sub-broker's quote as before.
+        overrides = await user_spread_cache.for_web_user(user_id)
+        own = {}
+        if overrides:
+            for i, p in enumerate(prices):
+                r = account_rewrite_tick(overrides, p)
+                if r is not None:
+                    own[i] = r
         owner = await tenant_quotes.owner_of_user(db, user_id)
         if await tenant_quotes.owner_has_spreads(db, owner):
-            prices = [await tenant_quotes.rewrite_tick(db, owner, p) for p in prices]
+            prices = [p if i in own else await tenant_quotes.rewrite_tick(db, owner, p) for i, p in enumerate(prices)]
+        prices = [own.get(i, p) for i, p in enumerate(prices)]
     return prices
 
 
@@ -169,6 +180,10 @@ async def get_price(
     tick = await instrument_service.get_price(symbol=symbol)
     if user_id is not None:
         from packages.common.src import tenant_quotes
+        from packages.common.src.user_spread import user_spread_cache, rewrite_tick as account_rewrite_tick
+        own = account_rewrite_tick(await user_spread_cache.for_web_user(user_id), tick.model_dump())
+        if own is not None:
+            return TickData(**own)
         owner = await tenant_quotes.owner_of_user(db, user_id)
         if await tenant_quotes.owner_has_spreads(db, owner):
             data = await tenant_quotes.rewrite_tick(db, owner, tick.model_dump())

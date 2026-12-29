@@ -17,7 +17,7 @@ from packages.common.src.models import (
     TradingAccount, Instrument, InstrumentConfig,
     TradeHistory, Transaction, CopyTrade, UserAuditLog, User,
 )
-from packages.common.src.instrument_pricing import resolve_commission, resolve_user_quote
+from packages.common.src.instrument_pricing import resolve_commission
 from packages.common.src.config import get_settings as _get_settings
 from . import wallet_service
 from packages.common.src.database import AsyncSessionLocal
@@ -302,23 +302,11 @@ async def place_order(
 
     bid, ask = await get_current_price(instrument.symbol)
 
-    # Per-user execution spread (opt-in). Re-derive THIS user's bid/ask from the
-    # broadcast mid so the fill reflects their resolved (per-user / per-tier)
-    # spread. Off by default → bid/ask stay the global broadcast quote.
-    from packages.common.src.tenant_quotes import client_quote, tenant_quoting_active
-    if await tenant_quoting_active(db, user_id):
-        # The client's sub-broker has their own spread: fill at the same quote
-        # their terminal shows (tenant_quotes), not the platform broadcast.
-        bid, ask = await client_quote(db, user_id, instrument.symbol, bid, ask)
-    elif _get_settings().USER_SPREAD_AT_EXECUTION:
-        try:
-            bid, ask = await resolve_user_quote(
-                db, instrument, bid, ask,
-                user_id=user_id, account_group_id=account.account_group_id,
-            )
-        except Exception as _uq_exc:
-            logger.warning("user quote (open) failed for %s, using broadcast: %s",
-                           instrument.symbol, _uq_exc)
+    # Fill at the quote this account's terminal shows: its own per-account /
+    # per-account-type spread (USER_SPREAD_AT_EXECUTION), else its
+    # sub-broker's quote (tenant_quotes), else the broadcast quote.
+    from packages.common.src.user_spread import account_quote
+    bid, ask = await account_quote(db, user_id, account.account_group_id, instrument.symbol, bid, ask)
 
     order = Order(
         account_id=account.id,
@@ -795,7 +783,8 @@ async def list_positions(account_id: UUID, user_id: UUID, status: str, db: Async
             TradingAccount.user_id == user_id,
         )
     )
-    if not result.scalar_one_or_none():
+    list_account = result.scalar_one_or_none()
+    if not list_account:
         raise HTTPException(status_code=404, detail="Account not found")
 
     query = select(Position).where(Position.account_id == account_id)
@@ -819,8 +808,9 @@ async def list_positions(account_id: UUID, user_id: UUID, status: str, db: Async
 
         if tick_data and pos_status == "open":
             tick = json.loads(tick_data)
-            from packages.common.src.tenant_quotes import client_quote
-            q_bid, q_ask = await client_quote(db, user_id, pos.instrument.symbol, tick["bid"], tick["ask"])
+            from packages.common.src.user_spread import account_quote
+            q_bid, q_ask = await account_quote(db, user_id, list_account.account_group_id,
+                                               pos.instrument.symbol, tick["bid"], tick["ask"])
             current_price = float(q_bid) if sv == "buy" else float(q_ask)
             profit = float(await calc_pnl_live(pos.side, pos.open_price, Decimal(str(current_price)), pos.lots, contract_size, instrument=pos.instrument))
 
@@ -1070,21 +1060,12 @@ async def close_position(position_id: UUID, req, user_id: UUID, db: AsyncSession
     sv = side_val(pos.side)
     c_bid = Decimal(str(tick["bid"]))
     c_ask = Decimal(str(tick["ask"]))
-    # Per-user execution spread (opt-in) — mirror the open fill so the spread is
-    # crossed exactly once per round trip at the user's own rate. Off by default
-    # → close uses the global broadcast bid/ask.
-    from packages.common.src.tenant_quotes import client_quote, tenant_quoting_active
-    if pos.instrument and await tenant_quoting_active(db, user_id):
-        c_bid, c_ask = await client_quote(db, user_id, pos.instrument.symbol, c_bid, c_ask)
-    elif _get_settings().USER_SPREAD_AT_EXECUTION and pos.instrument:
-        try:
-            c_bid, c_ask = await resolve_user_quote(
-                db, pos.instrument, c_bid, c_ask,
-                user_id=user_id, account_group_id=account.account_group_id,
-            )
-        except Exception as _uq_exc:
-            logger.warning("user quote (close) failed for %s, using broadcast: %s",
-                           pos.instrument.symbol, _uq_exc)
+    # Close at the quote this account sees, the same rule as the open fill, so
+    # the spread is crossed once per round trip at the account's own rate.
+    if pos.instrument:
+        from packages.common.src.user_spread import account_quote
+        c_bid, c_ask = await account_quote(db, user_id, account.account_group_id,
+                                           pos.instrument.symbol, c_bid, c_ask)
     close_price = c_bid if sv == "buy" else c_ask
     contract_size = pos.instrument.contract_size if pos.instrument else Decimal("100000")
 

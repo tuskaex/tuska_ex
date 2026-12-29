@@ -35,11 +35,9 @@ def _owner_clause(column, owner):
     return column.is_(None) if owner is None else column == owner
 
 
-# Hardcoded daily swap rate (Trading_Mechanism.docx: 0.01%/day on borrowed capital).
-# Used as the last-resort fallback by ``resolve_swap_rate`` when no SwapConfig
-# row applies. Historically this lived in overnight_fee_engine as a module-level
-# constant, but moving it here keeps the rate resolution in one file.
-DEFAULT_SWAP_DAILY_RATE = Decimal("0.0001")
+# Swap is configured the MT4 way: Long / Short are USD per lot per night
+# (negative = the client pays, positive = the client is paid). There is no
+# built-in rate: with no rule at any scope, no swap is booked.
 
 
 # ─── VIP brokerage discount ─────────────────────────────────────────
@@ -314,10 +312,14 @@ async def resolve_user_quote(
     around that mid. Using this at BOTH the open fill and the close makes the
     admin spread cross exactly ONCE per round trip at the USER's own rate,
     instead of trusting the single global broadcast spread. A user with no
-    config and no tier default collapses to zero spread (trades at mid).
+    config and no tier default trades on the broadcast quote as it is — the
+    LP's own bid/ask, which is what market-data streams when no admin spread
+    is set — instead of being collapsed to the mid (zero spread).
 
     Only affects pricing where the account is known; the broadcast stream and
-    any consumer that hasn't opted in keep using the global quote.
+    any consumer that hasn't opted in keep using the global quote. Order
+    fills and every price shown to a known account go through
+    user_spread.account_quote, which also applies a sub-broker's own spread.
     """
     b = Decimal(str(broadcast_bid))
     a = Decimal(str(broadcast_ask))
@@ -325,6 +327,15 @@ async def resolve_user_quote(
     spread_value, spread_type, price_impact = await resolve_spread_config(
         db, instrument, user_id=user_id, account_group_id=account_group_id, owner_id=owner_id,
     )
+    if spread_value <= 0 and (price_impact or Decimal("0")) <= 0:
+        return b, a
+    if (price_impact or Decimal("0")) == 0 and (user_id is not None or account_group_id is not None):
+        # No rule of the account's own: the broadcast quote already carries
+        # this exact spread, so fill at it as shown. Rebuilding it from the
+        # mid could move it by a tick when the spread is an odd number of ticks.
+        g_value, g_type, _ = await resolve_spread_config(db, instrument, owner_id=None)
+        if g_value > 0 and g_value == spread_value and g_type == spread_type:
+            return b, a
     pip = Decimal(str(getattr(instrument, "pip_size", None) or "0.0001"))
     digits = int(getattr(instrument, "digits", None) or 5)
     return symmetric_quote_from_mid(mid, spread_value, spread_type, pip, digits, price_impact)
@@ -387,7 +398,17 @@ async def resolve_commission(
     so callers like the trading-catalog page that just preview a rate can
     pass apply_xp_discount=False to show the rack rate.
     """
-    notional = lots * (instrument.contract_size or Decimal("100000")) * fill_price
+    # Percentage commissions are a share of the trade value IN USD. The raw
+    # lots x contract x price is in the instrument's quote currency (JPY for
+    # USDJPY), so charging it as dollars over-charged every non-USD-quoted
+    # symbol by the quote rate (~160x on USDJPY). Same conversion as P&L.
+    notional_usd: Optional[Decimal] = None
+
+    async def _notional() -> Decimal:
+        nonlocal notional_usd
+        if notional_usd is None:
+            notional_usd = await trade_value_usd(lots, fill_price, instrument)
+        return notional_usd
 
     base_commission: Optional[Decimal] = None
 
@@ -404,7 +425,7 @@ async def resolve_commission(
         )
         urow = ur.scalar_one_or_none()
         if urow:
-            base_commission = _commission_from_config(urow, lots, notional)
+            base_commission = await _commission_from_config(urow, lots, _notional)
 
         if base_commission is None:
             ur2 = await db.execute(
@@ -419,7 +440,7 @@ async def resolve_commission(
             )
             urow2 = ur2.scalar_one_or_none()
             if urow2:
-                base_commission = _commission_from_config(urow2, lots, notional)
+                base_commission = await _commission_from_config(urow2, lots, _notional)
 
     # Per-account-group scope (Layer C) — gateway-side only (account_group_id
     # is required). Checked between user-scope and instrument-scope so a
@@ -439,7 +460,7 @@ async def resolve_commission(
         )
         agirow = agir.scalar_one_or_none()
         if agirow:
-            base_commission = _commission_from_config(agirow, lots, notional)
+            base_commission = await _commission_from_config(agirow, lots, _notional)
 
         if base_commission is None:
             agr = await db.execute(
@@ -455,7 +476,7 @@ async def resolve_commission(
             )
             agrow = agr.scalar_one_or_none()
             if agrow:
-                base_commission = _commission_from_config(agrow, lots, notional)
+                base_commission = await _commission_from_config(agrow, lots, _notional)
 
     # Instrument → segment → default: the client's sub-broker's rows first,
     # then the platform's.
@@ -486,7 +507,7 @@ async def resolve_commission(
             r = await db.execute(q.limit(1))
             cfg = r.scalar_one_or_none()
             if cfg:
-                base_commission = _commission_from_config(cfg, lots, notional)
+                base_commission = await _commission_from_config(cfg, lots, _notional)
                 break
 
     # Tier-default fallbacks (Layer A): when nothing else matched, honour the
@@ -501,7 +522,7 @@ async def resolve_commission(
             if ag.commission_default is not None and Decimal(str(ag.commission_default)) > 0:
                 base_commission = Decimal(str(ag.commission_default)) * lots
             elif ag.commission_pct is not None:
-                base_commission = notional * Decimal(str(ag.commission_pct))
+                base_commission = (await _notional()) * Decimal(str(ag.commission_pct))
 
     if base_commission is None:
         return Decimal("0")
@@ -518,7 +539,30 @@ async def resolve_commission(
     return base_commission
 
 
-def _commission_from_config(cfg: ChargeConfig, lots: Decimal, notional: Decimal) -> Decimal:
+async def trade_value_usd(lots: Decimal, price: Decimal, instrument: Instrument) -> Decimal:
+    """lots x contract x price in USD (the account currency), MT4's trade value.
+
+    The raw figure is in the instrument's quote currency. Converted the way
+    P&L is: quote = USD unchanged; base = USD (USDJPY) / price, i.e.
+    lots x contract; otherwise x the live quote->USD rate (GBPJPY x 1/USDJPY).
+    With no live rate the quote-currency figure is kept, as before."""
+    from packages.common.src.trading_service import (
+        quote_to_account_pnl, quote_to_account_rate, _needs_cross_rate,
+    )
+    raw = Decimal(str(lots)) * Decimal(str(instrument.contract_size or Decimal("100000"))) * Decimal(str(price))
+    cross = None
+    q = _needs_cross_rate(instrument)
+    if q:
+        cross = await quote_to_account_rate(q)
+    return quote_to_account_pnl(
+        raw, getattr(instrument, "base_currency", None), getattr(instrument, "quote_currency", None),
+        Decimal(str(price)), "USD", symbol=getattr(instrument, "symbol", None), cross_rate=cross,
+    )
+
+
+async def _commission_from_config(cfg: ChargeConfig, lots: Decimal, notional_usd) -> Decimal:
+    """`notional_usd` is an async callable giving the trade value in USD; it
+    is only called for percentage charges, which need it."""
     v = Decimal(str(cfg.value or 0))
     ct = (cfg.charge_type or "").lower()
     if ct in ("commission_per_lot", "per_lot"):
@@ -526,11 +570,11 @@ def _commission_from_config(cfg: ChargeConfig, lots: Decimal, notional: Decimal)
     if ct in ("commission_per_trade", "per_trade"):
         return v
     if ct in ("commission_percentage", "percentage", "spread_percentage"):
-        return notional * (v / Decimal("100"))
+        return (await notional_usd()) * (v / Decimal("100"))
     return v * lots
 
 
-async def resolve_swap_rate(
+async def resolve_swap(
     db: AsyncSession,
     instrument: Instrument,
     side: str,
@@ -538,12 +582,13 @@ async def resolve_swap_rate(
     user_id: Optional[UUID] = None,
     account_group_id: Optional[UUID] = None,
     owner_id=_AUTO,
-) -> Tuple[Decimal, bool]:
-    """Returns ``(daily_rate, is_swap_free)`` for one open position.
-
-    ``daily_rate`` is the per-day swap rate to apply to the position's
-    borrowed notional. ``is_swap_free`` is True when the resolved config
-    explicitly marks the position swap-free (admin can do this per scope).
+) -> Tuple[Decimal, bool, Optional[int]]:
+    """Returns ``(usd_per_lot, is_swap_free, triple_swap_day)`` for one open
+    position, read the MT4 way: Long / Short are USD per lot per night,
+    negative when the client pays and positive when the client is paid.
+    ``is_swap_free`` is True when the matched rule marks the position
+    swap-free; ``triple_swap_day`` is that rule's 3-days-swap weekday
+    (0 = Monday), or None for MT4's default (Wednesday).
 
     Priority chain (mirrors commission resolution):
       1. User override + this instrument
@@ -554,7 +599,7 @@ async def resolve_swap_rate(
       6. Per-segment SwapConfig
       7. Default SwapConfig
       8. InstrumentConfig.swap_long / swap_short
-      9. ``DEFAULT_SWAP_DAILY_RATE`` (hardcoded fallback so old positions still charge)
+      9. No swap (0) — there is no built-in rate.
 
     ``side`` is ``"long"`` / ``"short"`` (long positions pay swap_long, etc).
     SwapConfig.swap_free=True at any matched scope short-circuits with rate=0.
@@ -562,11 +607,12 @@ async def resolve_swap_rate(
     side_l = (side or "long").lower()
     is_long = side_l in ("long", "buy")
 
-    def _rate_from_swap_cfg(cfg: SwapConfig) -> Tuple[Decimal, bool]:
+    def _rate_from_swap_cfg(cfg: SwapConfig) -> Tuple[Decimal, bool, Optional[int]]:
+        td = getattr(cfg, "triple_swap_day", None)
         if bool(getattr(cfg, "swap_free", False)):
-            return Decimal("0"), True
+            return Decimal("0"), True, td
         raw = cfg.swap_long if is_long else cfg.swap_short
-        return Decimal(str(raw or 0)), False
+        return Decimal(str(raw or 0)), False, td
 
     # 1-2. User scope
     if user_id is not None:
@@ -659,11 +705,26 @@ async def resolve_swap_rate(
     ic = await _get_instrument_config_row(db, instrument.id)
     if ic is not None:
         if bool(getattr(ic, "swap_free", False)):
-            return Decimal("0"), True
+            return Decimal("0"), True, None
         raw = ic.swap_long if is_long else ic.swap_short
         if raw is not None and Decimal(str(raw)) != 0:
-            return Decimal(str(raw)), False
+            return Decimal(str(raw)), False, None
 
-    # 9. Last-resort hardcoded fallback so existing positions keep being charged
-    # even before admins ever touch the swap config UI.
-    return DEFAULT_SWAP_DAILY_RATE, False
+    # 9. No rule anywhere: no swap.
+    return Decimal("0"), False, None
+
+
+async def resolve_swap_rate(
+    db: AsyncSession,
+    instrument: Instrument,
+    side: str,
+    *,
+    user_id: Optional[UUID] = None,
+    account_group_id: Optional[UUID] = None,
+    owner_id=_AUTO,
+) -> Tuple[Decimal, bool]:
+    """``(usd_per_lot, is_swap_free)`` — resolve_swap without the triple day."""
+    v, free, _ = await resolve_swap(
+        db, instrument, side, user_id=user_id, account_group_id=account_group_id, owner_id=owner_id,
+    )
+    return v, free

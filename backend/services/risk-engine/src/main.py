@@ -19,14 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.common.src.database import AsyncSessionLocal
 from packages.common.src.models import (
     Position, PositionStatus, TradingAccount, Instrument,
-    OrderSide, SwapConfig, Notification, Transaction, User,
+    OrderSide, Notification, Transaction, User,
 )
 from packages.common.src.redis_client import redis_client, PriceChannel, is_tick_stale
 from packages.common.src.kafka_client import produce_event, KafkaTopics
 from packages.common.src.config import get_settings
 from packages.common.src import corecen_trade_client
 from packages.common.src import lp_router
-from packages.common.src import tenant_quotes
+from packages.common.src.user_spread import account_quote
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-5s [%(name)s] %(message)s")
 logger = logging.getLogger("risk-engine")
@@ -56,7 +56,9 @@ class RiskEngine:
         await asyncio.gather(
             self._margin_monitor(),
             self._exposure_monitor(),
-            self._swap_calculator(),
+            # Swap is booked by the gateway's swap engine only (MT4 rollover,
+            # USD per lot per night); the old 21:00 UTC job here charged the
+            # same rules a second time with a different meaning.
         )
 
     async def stop(self):
@@ -100,7 +102,8 @@ class RiskEngine:
                             # dead-feed prices.
                             if is_tick_stale(tick):
                                 continue
-                            q_bid, q_ask = await tenant_quotes.client_quote(db, account.user_id, pos.instrument.symbol, tick["bid"], tick["ask"])
+                            q_bid, q_ask = await account_quote(db, account.user_id, account.account_group_id,
+                                                               pos.instrument.symbol, tick["bid"], tick["ask"])
                             current_price = q_bid if pos.side == OrderSide.BUY else q_ask
 
                             if pos.side == OrderSide.BUY:
@@ -190,7 +193,8 @@ class RiskEngine:
             # loss at a dead-feed quote.
             if is_tick_stale(tick):
                 continue
-            q_bid, q_ask = await tenant_quotes.client_quote(db, account.user_id, pos.instrument.symbol, tick["bid"], tick["ask"])
+            q_bid, q_ask = await account_quote(db, account.user_id, account.account_group_id,
+                                               pos.instrument.symbol, tick["bid"], tick["ask"])
             close_price = q_bid if pos.side == OrderSide.BUY else q_ask
 
             # A-book (true STP): close at PrimeXM first, at PrimeXM's price. If
@@ -426,72 +430,6 @@ class RiskEngine:
                 logger.error(f"Exposure monitor error: {e}")
 
             await asyncio.sleep(5)
-
-    async def _swap_calculator(self):
-        """Calculate and apply swap charges at rollover time (daily at 21:00 UTC)."""
-        logger.info("Swap calculator started")
-        while self._running:
-            now = datetime.now(timezone.utc)
-            if now.hour == 21 and now.minute == 0:
-                try:
-                    async with AsyncSessionLocal() as db:
-                        result = await db.execute(
-                            select(Position).where(Position.status == PositionStatus.OPEN)
-                        )
-                        positions = result.scalars().all()
-
-                        for pos in positions:
-                            swap_query = select(SwapConfig).where(
-                                SwapConfig.scope == "instrument",
-                                SwapConfig.instrument_id == pos.instrument_id,
-                                SwapConfig.is_enabled == True,
-                            )
-                            swap_result = await db.execute(swap_query)
-                            swap_config = swap_result.scalar_one_or_none()
-
-                            if not swap_config:
-                                inst = pos.instrument
-                                if inst and inst.segment_id:
-                                    swap_query = select(SwapConfig).where(
-                                        SwapConfig.scope == "segment",
-                                        SwapConfig.segment_id == inst.segment_id,
-                                        SwapConfig.is_enabled == True,
-                                    )
-                                    swap_result = await db.execute(swap_query)
-                                    swap_config = swap_result.scalar_one_or_none()
-                            if not swap_config:
-                                swap_query = select(SwapConfig).where(
-                                    SwapConfig.scope == "default",
-                                    SwapConfig.is_enabled == True,
-                                )
-                                swap_result = await db.execute(swap_query)
-                                swap_config = swap_result.scalar_one_or_none()
-
-                            if not swap_config or swap_config.swap_free:
-                                continue
-
-                            swap_rate = swap_config.swap_long if pos.side == OrderSide.BUY else swap_config.swap_short
-                            swap_amount = swap_rate * pos.lots
-
-                            triple_day = swap_config.triple_swap_day if swap_config.triple_swap_day is not None else 2
-                            if now.weekday() == triple_day:
-                                swap_amount *= 3
-
-                            pos.swap += swap_amount
-
-                            account = await db.get(TradingAccount, pos.account_id)
-                            if account:
-                                account.balance += swap_amount
-
-                        await db.commit()
-                        logger.info(f"Swap calculated for {len(positions)} positions")
-
-                except Exception as e:
-                    logger.error(f"Swap calculation error: {e}")
-
-                await asyncio.sleep(60)
-            else:
-                await asyncio.sleep(30)
 
 
 async def main():

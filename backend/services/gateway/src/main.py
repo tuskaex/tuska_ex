@@ -507,10 +507,16 @@ async def price_stream(websocket: WebSocket, token: str | None = Query(default=N
     # A sub-broker's client with their sub-broker's own spread gets every tick
     # re-quoted (tenant_quotes) so the terminal shows the price they fill at.
     from packages.common.src import tenant_quotes
+    from packages.common.src.user_spread import user_spread_cache, rewrite_tick as account_rewrite_tick
     tenant_owner = None
     if user:
         async with AsyncSessionLocal() as _db:
             tenant_owner = await tenant_quotes.owner_of_user(_db, user["user_id"])
+    # Per-account spread (USER_SPREAD_AT_EXECUTION): a signed-in trader with
+    # their own spread rule sees the quote they will fill at, rebuilt from the
+    # broadcast tick. Empty for everybody else.
+    overrides: dict = {}
+    overrides_at = -1e9
 
     try:
         ping_interval = 30
@@ -522,10 +528,29 @@ async def price_stream(websocket: WebSocket, token: str | None = Query(default=N
             # further behind — tens of seconds after a minute — while clients
             # showed it as "live".
             latest = await _drain_latest(pubsub, _price_key)
+            if user and asyncio.get_event_loop().time() - overrides_at >= 10:
+                try:
+                    overrides = await user_spread_cache.for_web_user(user["user_id"])
+                except Exception as exc:
+                    logger.warning("price stream: per-account spread unavailable: %s", exc)
+                    overrides = {}
+                overrides_at = asyncio.get_event_loop().time()
+            own: set = set()
+            if overrides and latest:
+                for k, data in list(latest.items()):
+                    try:
+                        t = account_rewrite_tick(overrides, json.loads(data))
+                    except (ValueError, TypeError, AttributeError):
+                        t = None
+                    if t is not None:
+                        latest[k] = json.dumps(t)
+                        own.add(k)
             if tenant_owner is not None and latest:
                 async with AsyncSessionLocal() as _db:
                     if await tenant_quotes.owner_has_spreads(_db, tenant_owner):
                         for k, data in list(latest.items()):
+                            if k in own:
+                                continue
                             try:
                                 latest[k] = json.dumps(await tenant_quotes.rewrite_tick(_db, tenant_owner, json.loads(data)))
                             except (ValueError, TypeError):
