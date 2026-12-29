@@ -428,6 +428,7 @@ async def place_order(
             status="open",
             commission=commission,
             lp_hedged=lp_hedged,
+            comment=req.comment,
         )
         db.add(position)
 
