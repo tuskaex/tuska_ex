@@ -41,6 +41,9 @@ class ResetPasswordRequest(BaseModel):
     # Accepts the 6-digit reset code (app) or a longer token (legacy link).
     token: str = Field(min_length=6, max_length=512)
     new_password: str = Field(min_length=8, max_length=128)
+    # The email the code was sent to. Optional so older clients that send
+    # only the code keep working; when present the code must belong to it.
+    email: Optional[EmailStr] = None
 
     @field_validator("new_password")
     @classmethod

@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { Eye, EyeOff } from 'lucide-react';
@@ -29,15 +29,53 @@ function ResetPasswordForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const brand = useTenantBrand();
-  // Email now sends a 6-digit code (no magic link). Pre-fill from a legacy
-  // ?token= link if present, otherwise the user types the code.
-  const [code, setCode] = useState(searchParams.get('token') || '');
+  // Two steps: the email the code is sent to, then the 6-digit code with the
+  // new password. A legacy ?token= link skips straight to the second step.
+  const legacyToken = searchParams.get('token') || '';
+  const [step, setStep] = useState<'email' | 'code'>(legacyToken ? 'code' : 'email');
+  const [email, setEmail] = useState('');
+  const [sending, setSending] = useState(false);
+  // Seconds until "Resend code" is offered again: the server allows a few
+  // requests per ten minutes, so the button must not invite a burst.
+  const [cooldown, setCooldown] = useState(0);
+  const [code, setCode] = useState(legacyToken);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [loading, setLoading] = useState(false);
   const strength = scorePassword(password);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
+
+  const sendCode = async () => {
+    const addr = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) {
+      toast.error('Enter the email address of your account');
+      return;
+    }
+    setSending(true);
+    try {
+      await api.post<{ message: string }>('/auth/forgot-password', { email: addr });
+      toast.success('If an account exists for this email, a 6-digit code is on its way.');
+      setCode('');
+      setStep('code');
+      setCooldown(60);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Could not send the code. Try again.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSendCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    void sendCode();
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,6 +96,8 @@ function ResetPasswordForm() {
       const res = await api.post<{ message: string }>('/auth/reset-password', {
         token: code.trim(),
         new_password: password,
+        // Ties the code to the account it was requested for.
+        ...(email.trim() ? { email: email.trim() } : {}),
       });
       toast.success(res.message || 'Password reset');
       router.replace('/auth/login');
@@ -106,7 +146,52 @@ function ResetPasswordForm() {
         )}
         <div className="glass-panel rounded-3xl p-8 noise-texture overflow-hidden">
           <h1 className="text-xl font-bold text-text-primary mb-2">Reset password</h1>
-          <p className="text-xs text-text-tertiary mb-6">Enter the 6-digit code we emailed you, then choose a new password.</p>
+          {step === 'email' ? (
+            <>
+              <p className="text-xs text-text-tertiary mb-6">
+                Enter the email address of your account. We will email you a 6-digit code to reset your password.
+              </p>
+              <form onSubmit={handleSendCode} className="space-y-4">
+                <Input
+                  label="Email"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  autoFocus
+                />
+                <Button type="submit" variant="primary" size="lg" fullWidth loading={sending}>
+                  Send code
+                </Button>
+              </form>
+            </>
+          ) : (
+          <>
+          <p className="text-xs text-text-tertiary mb-2">
+            {email.trim()
+              ? <>We sent a 6-digit code to <span className="text-text-primary">{email.trim()}</span>. It is valid for 15 minutes. Check your spam folder if it has not arrived.</>
+              : 'Enter the 6-digit code we emailed you, then choose a new password.'}
+          </p>
+          <div className="flex items-center justify-between mb-6 text-xxs">
+            <button
+              type="button"
+              onClick={() => setStep('email')}
+              className="text-buy hover:text-buy-light transition-fast"
+            >
+              Change email
+            </button>
+            {email.trim() ? (
+              <button
+                type="button"
+                onClick={() => void sendCode()}
+                disabled={cooldown > 0 || sending}
+                className="text-buy hover:text-buy-light transition-fast disabled:text-text-tertiary disabled:cursor-not-allowed"
+              >
+                {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
+              </button>
+            ) : null}
+          </div>
           <form onSubmit={handleSubmit} className="space-y-4">
             <Input
               label="Reset code"
@@ -173,6 +258,8 @@ function ResetPasswordForm() {
               Update password
             </Button>
           </form>
+          </>
+          )}
           <p className="text-center mt-6">
             <Link href="/auth/login" className="text-xxs text-buy hover:text-buy-light transition-fast">
               Back to sign in

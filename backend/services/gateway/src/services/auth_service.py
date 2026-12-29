@@ -4,6 +4,7 @@ import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Optional
 
 import pyotp
 from fastapi import Request
@@ -1160,10 +1161,21 @@ async def forgot_password(email: str, request: Request, db: AsyncSession) -> dic
     assert_same_origin(request)
     rate_limit_http(request, "forgot-password", 5, 600.0)
     msg = {"message": "If an account exists for this email, you will receive password reset instructions shortly."}
-    result = await db.execute(select(User).where(User.email == email))
+    # Matched without regard to case, the way sign-in matches it: an email
+    # typed as "Name@Gmail.com" must find the account stored in lower case.
+    result = await db.execute(select(User).where(func.lower(User.email) == email.strip().lower()))
     user = result.scalar_one_or_none()
     if not user or user.status in ("banned", "blocked"):
+        logger.info("Password reset requested for an address with no active account")
         return msg
+
+    # Only the newest code works: asking again retires any earlier one, so a
+    # user who requests twice is never left with two live codes.
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user.id, PasswordResetToken.used.is_(False))
+        .values(used=True)
+    )
 
     # 6-digit numeric code — the user types it into the app's reset-password
     # screen. reset_password() verifies hash_token(code), so the same backend
@@ -1191,26 +1203,40 @@ async def forgot_password(email: str, request: Request, db: AsyncSession) -> dic
     return msg
 
 
-async def reset_password(token: str, new_password: str, request: Request, db: AsyncSession) -> dict:
+async def reset_password(
+    token: str, new_password: str, request: Request, db: AsyncSession, email: Optional[str] = None,
+) -> dict:
     assert_same_origin(request)
     rate_limit_http(request, "reset-password", 20, 600.0)
     token_hash = hash_token(token.strip())
     now = datetime.now(timezone.utc)
-    result = await db.execute(
-        select(PasswordResetToken).where(
-            PasswordResetToken.token_hash == token_hash,
-            PasswordResetToken.used.is_(False),
-            PasswordResetToken.expires_at > now,
-        )
+    q = select(PasswordResetToken).where(
+        PasswordResetToken.token_hash == token_hash,
+        PasswordResetToken.used.is_(False),
+        PasswordResetToken.expires_at > now,
     )
-    row = result.scalar_one_or_none()
+    # The web form sends the email the code was requested for, which ties
+    # the 6-digit code to that one account: a guessed code can then only
+    # ever unlock the account it was typed for. Older clients that send the
+    # code alone are still accepted.
+    if email:
+        q = q.join(User, User.id == PasswordResetToken.user_id).where(
+            func.lower(User.email) == email.strip().lower()
+        )
+    result = await db.execute(q)
+    row = result.scalars().first()
     if not row:
-        raise AuthServiceError("Invalid or expired reset link")
+        raise AuthServiceError("Invalid or expired reset code")
     user = await db.get(User, row.user_id)
     if not user:
-        raise AuthServiceError("Invalid or expired reset link")
+        raise AuthServiceError("Invalid or expired reset code")
     user.password_hash = hash_password(new_password)
-    row.used = True
+    # Every outstanding code for this account dies with the reset.
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user.id, PasswordResetToken.used.is_(False))
+        .values(used=True)
+    )
     await db.commit()
     return {"message": "Password has been reset. You can sign in now."}
 
