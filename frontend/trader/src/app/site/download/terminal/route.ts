@@ -14,7 +14,7 @@ export const dynamic = 'force-dynamic'
  * The bytes come from the platform's downloads folder (served by nginx),
  * overridable with TERMINAL_INSTALLER_URL.
  */
-const DEFAULT_SOURCE = 'https://tuskaex.com/downloads/TuskaExTerminal-Setup-2.7.exe'
+const DEFAULT_SOURCE = 'https://tuskaex.com/downloads/TuskaExTerminal-Setup-2.8.exe'
 
 export async function GET(): Promise<Response> {
   const brand = await getSiteBrand()
