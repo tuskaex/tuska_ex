@@ -259,6 +259,15 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     sensitive: true,
   },
   {
+    key: 'edit_money_records',
+    label: 'Edit deposits & withdrawals',
+    // require_owned_row keeps this to their own clients' records. The client's
+    // balance follows every change, and each one is in the audit log.
+    hint: '⚠ Change the amount or delete the record — the client’s balance changes with it',
+    perms: ['deposits.edit', 'withdrawals.edit'],
+    sensitive: true,
+  },
+  {
     key: 'risk',
     defaultForNewTenant: true,
     label: 'Risk controls',

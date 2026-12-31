@@ -122,6 +122,7 @@ TENANT_GRANTABLE_PERMISSIONS = frozenset({
     "trades.manage",                                         # Book Management (A/B)
     "deposits.view", "deposits.approve", "deposits.reject",  # Deposits / Transactions
     "withdrawals.view", "withdrawals.approve", "withdrawals.reject",
+    "deposits.edit", "withdrawals.edit",                     # Edit / delete them (own clients)
     "exposure.view",                                         # Analytics
     "audit_logs.view", "admin_audit_logs.view",                                       # Audit logs
     "tickets.view", "tickets.reply", "tickets.assign",       # Support
