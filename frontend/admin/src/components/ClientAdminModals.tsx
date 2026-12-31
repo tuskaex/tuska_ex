@@ -118,11 +118,13 @@ export function SecretsPanel({ rows, onDone }: { rows: { label: string; value: s
   );
 }
 
+// Last known list, shown while the current one loads. Fetched again on every
+// open, so a type added or switched off meanwhile appears without a refresh.
 let _typesCache: AccountTypeOption[] | null = null;
 export function useAccountTypes(open: boolean) {
   const [types, setTypes] = useState<AccountTypeOption[]>(_typesCache ?? []);
   useEffect(() => {
-    if (!open || _typesCache) return;
+    if (!open) return;
     adminApi.get<{ items: AccountTypeOption[] }>('/users/account-type-options')
       .then((r) => { _typesCache = r.items || []; setTypes(_typesCache); })
       .catch((e) => toast.error(errText(e)));
@@ -138,7 +140,7 @@ function TypeAndLeverage({ types, isDemo, setIsDemo, groupId, setGroupId, levera
   const sel = list.find((t) => t.id === groupId);
   useEffect(() => {
     if (!list.find((t) => t.id === groupId)) setGroupId(list[0]?.id ?? '');
-  }, [isDemo, types.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isDemo, types]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="grid grid-cols-3 gap-3">
       <div>

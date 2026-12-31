@@ -18,7 +18,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update, func
+from sqlalchemy import and_, or_, select, update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.common.src.auth import hash_password, verify_password
@@ -28,6 +28,7 @@ from packages.common.src.models import (
     PasswordResetToken,
 )
 from dependencies import write_audit_log, scope_user_ids
+from packages.common.src.account_groups import groups_criterion
 from packages.common.src.tenant_scope import admin_owner_id, client_owner_id, owned_by
 
 # Labels of the desktop sessions an account password opens (gateway
@@ -107,9 +108,10 @@ async def _new_account_number(db: AsyncSession) -> str:
 
 async def _group_for(db: AsyncSession, group_id: uuid.UUID, is_demo: bool, owner_id=None) -> AccountGroup:
     # TuskaEx: account types belong to an owner (NULL = platform, else the
-    # sub-broker). A client may only use their own broker's types.
+    # sub-broker). Same rule as the client's own Open account page: the
+    # broker's types if they have any of this kind, else the platform's.
     group = (await db.execute(select(AccountGroup).where(
-        AccountGroup.id == group_id, owned_by(AccountGroup.owner_admin_id, owner_id)))).scalar_one_or_none()
+        AccountGroup.id == group_id, await groups_criterion(db, owner_id, bool(is_demo))))).scalar_one_or_none()
     if not group or group.is_active is False:
         raise HTTPException(status_code=400, detail="Account type not found or inactive.")
     if bool(group.is_demo) != bool(is_demo):
@@ -453,10 +455,15 @@ async def list_online_users(admin: User | None, db: AsyncSession) -> dict:
 
 async def list_account_type_options(db: AsyncSession, admin=None) -> dict:
     """Active account types for the New client / Add account / Change type
-    pickers. Names and leverage only, so sub-admins can use it too."""
+    pickers. Names and leverage only, so sub-admins can use it too. Exactly the
+    types _group_for accepts: a sub-broker without live (or demo) types of
+    their own gets the platform's, as their clients do."""
+    owner = admin_owner_id(admin)
     rows = (await db.execute(
-        select(AccountGroup).where(AccountGroup.is_active.isnot(False),
-                                   owned_by(AccountGroup.owner_admin_id, admin_owner_id(admin)))
+        select(AccountGroup).where(AccountGroup.is_active.isnot(False), or_(
+            and_(AccountGroup.is_demo.isnot(True), await groups_criterion(db, owner, False)),
+            and_(AccountGroup.is_demo.is_(True), await groups_criterion(db, owner, True)),
+        ))
         .order_by(AccountGroup.is_demo, AccountGroup.name)
     )).scalars().all()
     return {"items": [{

@@ -115,6 +115,8 @@ def tenant_of(admin):
 TENANT_GRANTABLE_PERMISSIONS = frozenset({
     "analytics.view",                                        # Dashboard
     "users.view",                                            # Users
+    "users.create",                                          # New client / Add account (own pool)
+    "users.change_group", "users.reset_password",            # Client's account type, passwords
     "kyc.view", "kyc.manage",                                # Identity verification
     "trades.view", "positions.view", "orders.view",          # Trades
     "trades.manage",                                         # Book Management (A/B)

@@ -230,6 +230,27 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   },
 
   {
+    key: 'create_clients',
+    defaultForNewTenant: true,
+    label: 'Create clients',
+    hint: 'New client, and more trading accounts for their own clients',
+    perms: ['users.create'],
+  },
+  {
+    key: 'change_account_type',
+    label: 'Change account type',
+    hint: 'Move a client’s account to another of their account types',
+    perms: ['users.change_group'],
+    sensitive: true,
+  },
+  {
+    key: 'reset_passwords',
+    label: 'Reset client passwords',
+    hint: 'Login, master and investor passwords of their own clients',
+    perms: ['users.reset_password'],
+    sensitive: true,
+  },
+  {
     key: 'funds',
     defaultForNewTenant: true,
     label: 'Adjust balances',

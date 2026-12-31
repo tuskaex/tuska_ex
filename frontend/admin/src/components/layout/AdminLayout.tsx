@@ -43,8 +43,13 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       // Cookie-based session — we don't know if it's valid until we
       // actually call /auth/me. If admin is already cached from a
       // previous render, render immediately; otherwise probe.
-      if (useAuthStore.getState().admin) {
+      const cached = useAuthStore.getState().admin;
+      if (cached) {
         finish('ready');
+        // Straight after login the permissions are still unknown (the login
+        // answer has none), and unknown hides nothing. Fetch them now, or
+        // buttons this admin may not use stay on screen until a page refresh.
+        if (cached.permissions === null) void refreshAdminProfile();
         return;
       }
 
